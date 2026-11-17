@@ -1,0 +1,12 @@
+[package]
+name = "rivet-testserver"
+description = "Local HTTP/1.1 test server with Range, faults, throttling and redirects (tests and benchmarks only)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "rivet-testserver"
+path = "src/main.rs"
+
+[dependencies]

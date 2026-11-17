@@ -1,0 +1,6 @@
+[alias]
+xtask = "run -q -p xtask --"
+
+# Static CRT: no vcruntime140.dll dependency for the shipped exes.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

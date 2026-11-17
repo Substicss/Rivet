@@ -1,0 +1,18 @@
+[package]
+name = "rivet-cli"
+description = "Rivet command-line / silent installer (console subsystem)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "rivet-cli"
+path = "src/main.rs"
+
+[dependencies]
+lexopt = "0.3.2"
+rivet-core = { path = "../rivet-core" }
+rivet-platform = { path = "../rivet-platform" }
+
+[dev-dependencies]
+rivet-testserver = { path = "../rivet-testserver" }

@@ -1,0 +1,405 @@
+# Rivet: design doc and risk list
+
+Status: **approved 2026-11-17** with the changes below. These override anything
+later in the doc that disagrees.
+
+## 0. Approved decisions
+
+1. **Torrent is a Cargo feature.** The `lite` build (HTTP + archives) targets
+   < 3 MB and comes first. The `full` build adds torrent through **librqbit**,
+   with a size target of about 5–6 MB. No hand-written torrent engine for now.
+   Revisit that only if size really matters.
+2. **Two executables** share `rivet-core`: `rivet.exe` (GUI subsystem) and
+   `rivet-cli.exe` (console subsystem). This replaces section 3.6.
+3. Kept from the draft:
+   - the 32 MB RAM reorder window. On overflow it spills to scratch if one is
+     set, otherwise it throttles. It never fails.
+   - zlib-rs for streaming deflate.
+   - the DHT bootstrap host list shown before the job, with a toggle, plus a
+     "no DHT" mode.
+   - the opt-in Defender exclusion, built last and reverted after a crash.
+   - `SetFileValidData` only when already admin, on large unbuffered files.
+4. **The elevated helper** runs only the exact job it was launched with.
+   * The job spec is serialized by the unelevated parent to a file in a
+     per-user directory. Its SHA-256 is passed on the helper's command line.
+     The helper refuses to start if the hash doesn't match, and it never
+     re-reads the file after that check.
+   * IPC is a named pipe with a DACL that grants access only to the current
+     user's SID. It uses `PIPE_REJECT_REMOTE_CLIENTS` and
+     `FILE_FLAG_FIRST_PIPE_INSTANCE`, and the helper checks the client's
+     process ID.
+   * Protocol: helper → parent is progress and state only. Parent → helper
+     accepts only `Pause | Resume | Cancel | SetLimits(Limits)`, where
+     `SetLimits` takes numeric fields only. No paths, no commands, nothing to
+     execute. Unknown messages close the pipe.
+5. **Binary size is measured at every milestone** (`cargo xtask dist`), and you
+   are told before any feature is cut.
+
+---
+
+## 1. Shape of the system
+
+```
+            ┌────────────── Limiter layer (token buckets, caps, live-updatable) ─────────────┐
+            │                                                                                 │
+ Source ──► Reassembler ──► Container decoder ──► Router ──► Sink/Writer ──► Verifier
+ Http         reorder window    Zip | 7z | Tar(gz/xz/zst)   glob rules   disk I/O      hashes
+ Torrent      (RAM-bounded)     | Iso | Raw                 → dest path  per-drive pool
+ Local                                                                                      
+            └────────────── Scheduler (connections, segment size, threads, queue depth) ─────┘
+                                        │
+                              ProgressModel (atomics + snapshot @ ≤10 Hz)
+                                        │
+                                GUI (Win32)  /  CLI
+```
+
+* Every stage is a struct with typed input and output, connected by **bounded
+  channels** that carry pooled buffers (`PooledBuf`, fixed-size slabs from one
+  `BufferPool`). When the pool is empty, upstream blocks. That gives
+  backpressure and a hard RAM cap from the same mechanism.
+* The **unit of work is a byte range of a source object**, tagged with
+  `(object_id, offset)`. Decoders that can do random access (ZIP, ISO, raw)
+  take ranges in any order. Sequential decoders (tar.*, solid 7z folders) take
+  them only from the reassembler, in order.
+* **Limiter**: one `Arc<Limits>`. Each cap is an `AtomicU64` (0 = unlimited).
+  Hot loops do `if cap == 0 { fast path } else { bucket.take(n) }`, so the
+  unlimited path costs one relaxed load and a predictable branch. Live changes
+  are an atomic store, and the bucket refills every ≤100 ms, so a change takes
+  effect in well under 1 s.
+* **Scheduler**: a control loop running every 250 ms. It reads throughput per
+  connection, per mirror and per disk, then adds or removes connections
+  (hill-climb: add one while the gain is ≥5%, back off on a plateau), resizes
+  segments and fits queue depths to the RAM budget.
+* **ProgressModel**: per-file `AtomicU8 stage` plus byte counters in one flat
+  array (cheap enough for 500k files). The UI pulls a snapshot. Nothing in the
+  pipeline ever calls into the UI.
+
+### Crate layout (Cargo workspace)
+
+| crate | contents |
+|---|---|
+| `rivet-core` | job model, pipeline stages, decoders, router, limiter, scheduler, state/resume, presets. No UI. Platform-neutral except behind traits |
+| `rivet-platform` | traits `FileSink`, `StorageInfo`, `ProcessLimits`, `Elevation`, `SystemSignals` (fullscreen, battery, metered) + `windows/` impl (windows-sys). Linux impl later |
+| `rivet-torrent` | thin adapter over librqbit, behind the `torrent` feature (`full` build only) |
+| `rivet-ui-win32` | native window, owner-drawn controls, process bar, virtual list |
+| `rivet` (bin, GUI subsystem) | GUI entry point |
+| `rivet-cli` (bin, console subsystem) | CLI / silent / dry-run entry point |
+| `xtask` / `bench/` | release build script, size check, benchmark harness, local test server |
+
+### Key implementation choices
+
+| area | choice | why |
+|---|---|---|
+| concurrency (changed in (a)) | **blocking I/O, one thread per connection** (≤16) plus writer and verifier threads with 256 KiB stacks. No async runtime in the lite build | 4–16 connections don't need an async runtime. Saves roughly 1 MB (tokio + hyper). Cancel works by shutting down the socket. The `full` build gets tokio through librqbit anyway |
+| HTTP (changed in (a)) | **own HTTP/1.1 client** on `httparse`: Content-Length, chunked and close-delimited bodies, redirects, Range/If-Range. TLS ALPN offers `http/1.1` only | body bytes go straight from the socket into pooled aligned buffers with no allocation (the spec's hot-loop rule). Range segments need separate TCP connections anyway (see section 2). **Open question for (b):** add the `h2` crate (~300 KB) for the rare h2-only servers? |
+| TLS | **SChannel** (OS TLS) via `schannel`/`tokio-native-tls` with ALPN | validation by the OS cert store, always on. Roughly 1 MB smaller than rustls+ring. Linux build will use rustls |
+| deflate | libdeflate for whole entries ≤ buffer budget, `zlib-rs` streaming for larger ones | libdeflate cannot stream (see 3.4) |
+| zstd | `zstd` (libzstd, decoder-only build) | see 3.4 on threading |
+| xz/lzma | liblzma via `xz2`/`liblzma-sys`, MT stream decoder for multi-block xz | fastest available decoder, parallel where blocks exist |
+| 7z | `sevenz-rust2` (pure Rust) behind our streaming adapter | LZMA/LZMA2/BCJ/PPMd coverage |
+| hashes | `sha2` (SHA-NI via cpufeatures), `blake3` (SIMD), `crc32fast` (PCLMUL) | runtime CPU detection |
+| disk | positioned sync writes on a per-drive writer pool, overlapped+IOCP for the unbuffered big-file path | simplest fast path. IOCP only where queue depth matters. Benchmark decides |
+| UI | windows-sys, plain Win32 + owner draw, GDI DIB for the process bar, `LVS_OWNERDATA` list view | ~300 KB, starts in <30 ms |
+| config | TOML for presets (human-edited), compact binary for resume state | avoids carrying two serde formats in hot paths |
+| binary | MSVC target, `+crt-static`, profile from the spec, per-crate `opt-level` overrides | no DLLs |
+
+---
+
+## 2. How the hard parts work
+
+**Segmented and mirrored HTTP.** HEAD/GET probe gives size, `Accept-Ranges`,
+a strong ETag or Last-Modified, and whether the protocol is h1 or h2. Segments
+are taken from a shared work queue. The fastest connection steals the tail of
+the slowest one ("endgame" duplicate request on the last segment). Mirrors are
+probed with a 1 MB range race. Every mirror must agree on size and validator,
+otherwise it is dropped with a visible warning. **HTTP/2 note:** multiple range
+streams on one h2 connection share one TCP congestion window, so for segmenting
+we open N separate connections (one stream each). h2 still wins for many
+small requests (ZIP directory probe, many-file mirrors).
+
+**Pipelined extraction without a temp file.**
+* *Raw file*: each segment is written at its own offset. No reordering.
+* *ZIP* (best case): range-fetch the EOCD and central directory (plus ZIP64
+  records) first, then schedule **entries** as independent work items. Small
+  entries are fetched whole and decoded with libdeflate. Large entries are
+  split into windowed segments and decoded in order with zlib-rs. Several
+  entries decode in parallel on the CPU pool.
+* *Sequential streams* (tar.gz/xz/zst, solid 7z folder): parallel connections
+  fetch inside a **sliding reorder window** in front of the decode cursor
+  (default 32 MB, shrinks under the RAM cap). Out-of-order bytes wait in pooled
+  buffers. If the head of the window stalls, it is re-requested from the
+  fastest connection or mirror.
+* *No Range support*: single stream. ZIP falls back to local-header parsing
+  (see risks). 7z without Range cannot stream (header is at the end), so it
+  needs a scratch location or spooling the archive. The plan shows this
+  before the job starts.
+
+**Resume.** The state file `<dest>\.rivet\job.state` is small, written
+atomically (write+rename) about every 2 s. It records the validator, completed
+byte ranges per object, and completed entries per archive. Raw and ZIP resume
+at range or entry granularity. Solid streams resume from the last independent
+block boundary (xz block, zstd frame, 7z folder) because decoder state cannot
+be checkpointed.
+
+**Writer.** All directories are created up front from the plan. Files are
+preallocated with `SetFileInformationByHandle(FileAllocationInfo/EndOfFile)`.
+Big files (≥256 MB) on SSD use `FILE_FLAG_NO_BUFFERING|WRITE_THROUGH` with
+4 KiB-aligned pool buffers, and the unaligned tail is written through a second
+buffered handle. Many small files use buffered writes and **parallel
+`CloseHandle`** (Defender scans on close, so close is the real bottleneck).
+There is one `FlushFileBuffers` pass at the end. HDD or SSD comes from
+`IOCTL_STORAGE_QUERY_PROPERTY(StorageDeviceSeekPenaltyProperty)`: on HDD,
+1 writer with large sequential writes. On SSD/NVMe, 4–8 writers.
+
+**Elevation.** The GUI never runs elevated, because UIPI would block drag and
+drop from Explorer. When the plan touches a protected path, Rivet starts
+`rivet-cli.exe --worker <job-file> <sha256>` through `ShellExecuteEx("runas")`
+at that moment. Section 0.4 has the job pinning and pipe ACL rules.
+The elevated worker runs the job engine, and the unelevated GUI reads progress
+over a named pipe. The same broker handles the Defender exclusion and the
+uninstall registry entry.
+
+**Process bar.** Files are binned into pixel columns (500k files on 600 px
+gives about 830 per column). Each column takes the colour of its least-advanced
+stage, with brightness for the fill fraction. It is rendered into a 32-bpp DIB
+with one `StretchDIBits` per frame, at 10 Hz maximum, and only when the
+snapshot changed.
+
+---
+
+## 3. Spec conflicts and my recommendations
+
+### 3.1 Binary < 3 MB vs librqbit (superseded by 0.1: librqbit behind a feature)
+librqbit pulls in a large dependency tree (its own HTTP API, serde stack and
+tracing). On its own it would likely use most of the 3 MB budget.
+**Recommend:** a minimal in-house engine in `rivet-torrent`: BEP 3/9/10
+(metadata over ut_metadata)/5 (DHT, client only)/11 (PEX)/19 (web seeds)/
+15 (UDP trackers), with no uTP in v1. Target ≤500 KB. It reuses our HTTP,
+buffer pool, limiter and writer. Cost: milestone (f) becomes the largest one.
+Alternative: put librqbit behind a cargo feature and accept a larger
+"full" build.
+
+### 3.2 Projected binary size is tight
+Rough estimate: tokio+hyper+h2 ~1.0 MB, decoders ~0.7 MB, torrent ~0.4 MB,
+hashes ~0.15 MB, UI ~0.3 MB, the rest ~0.3 MB. Total about 2.9 MB.
+**Recommend:** measure with `cargo bloat` at the end of every milestone and
+fail the build script above 3 MB. If the budget gets tight, use these levers
+in order: opt-level "s" for cold crates, a decoder-only zstd build, dropping
+BLAKE3's AVX-512 path, and making 7z/ISO optional features. I will tell you
+before taking any of them.
+
+### 3.3 "No temp files" + parallel segments + RAM cap
+For solid formats, out-of-order bytes must live somewhere. **Recommend:**
+the RAM-bounded reorder window from section 2, with no disk spill unless a
+scratch location is set. The trade-off: under a tiny RAM cap, solid archives
+download with less parallelism. At 1 Gbps a 32 MB window is about 250 ms of
+data, which I expect to be enough. I'll confirm with benchmarks in (c).
+
+### 3.4 Decompressor claims that need correcting
+* **libdeflate has no streaming API.** It decodes whole buffers only. Use it
+  per ZIP entry and gzip member when they fit the buffer budget, and zlib-rs
+  otherwise.
+* **libzstd has no multi-threaded decompression.** It only parallelises
+  compression. Parallel decode is possible only for multi-frame or seekable
+  zstd. Single-frame .zst decodes at about 1–1.5 GB/s on one core, which is
+  usually faster than the disk.
+* **xz** decodes in parallel only when the file has multiple blocks
+  (`xz -T` output does, plain `xz` does not).
+
+### 3.5 DHT/trackers vs "no network calls except the sources the user gave"
+Trackers and peers come from the torrent itself. DHT bootstrap nodes
+(router.bittorrent.com and similar) do not. **Recommend:** DHT ON for magnets
+without trackers, and the bootstrap hosts listed in the pre-start screen with a
+toggle. Clipboard detection is local only and never goes on the network.
+
+### 3.6 Single exe for GUI and CLI (superseded by 0.2: two exes)
+A GUI-subsystem exe has no console, so `rivet --silent` from cmd returns
+immediately and its output interleaves with the prompt. A console-subsystem exe
+flashes a console when double-clicked. **Recommend:** console subsystem plus the
+Windows 11 24H2 `consoleAllocationPolicy=detached` manifest, so Explorer
+launches get no console (I need to verify this in (h)). On Windows 10, fall
+back to an immediate `FreeConsole`, which may flash briefly. Until (g) the CLI
+is the main interface, so this doesn't block earlier milestones.
+
+### 3.7 Defender exclusion
+This works, but adding Defender exclusions is behaviour that AV heuristics and
+corporate policy watch for. It can be blocked by GPO or Intune
+(`DisableLocalAdminMerge`), and it may hurt SmartScreen and AV reputation for
+the whole exe. **Recommend:** keep it as spec'd (opt-in, default off,
+UAC-gated) and build it last (h). Write a revert marker before adding the
+exclusion, so a crash leads to a revert on the next launch.
+
+### 3.8 SetFileValidData
+If the process crashes before every byte is written, the file exposes old disk
+contents to anyone who can read it. It needs admin
+(`SE_MANAGE_VOLUME_NAME`). **Recommend:** use it only in an elevated worker,
+only on the unbuffered big-file path, and only with resume tracking written
+ranges (never trusting file size).
+
+---
+
+## 4. Risk list
+
+**Streaming extraction, per format**
+| format | risk | mitigation |
+|---|---|---|
+| ZIP | stored (method 0) entries with a data descriptor (bit 3) have no size in the local header, so they can't be streamed without Range | Range is almost always available. Otherwise spool only that entry. Clear message |
+| ZIP | ZIP64, split/spanned archives, AES/ZipCrypto encryption | ZIP64 supported. Split and encrypted archives are refused at plan time with a clear error |
+| ZIP | zip-slip (`../`), absolute paths, `:` (ADS), reserved names (CON, NUL), trailing dots/spaces, case-only collisions | path sanitiser in the router with unit tests. Collisions follow the overwrite policy |
+| 7z | header at the end of the file, and often LZMA-compressed | range-fetch the tail first. Torrents prioritise the last pieces |
+| 7z | solid block is strictly sequential | parallel across folders only. Inside a folder, the reorder window |
+| tar.* | sequential only, no index | windowed reordering. Resume at a compressed block boundary |
+| ISO | Windows ISOs are UDF-bridge, and >4 GB files (install.wim) exist only in UDF | ISO9660+Joliet first, UDF 2.01 read support in (c) or (h) (sizeable) |
+| any | corrupt or truncated archive mid-stream after files were written | roll back every file this job created (tracked in the plan). Verify mode re-checks |
+
+**Torrent + streaming extraction**
+* Pure sequential picking hurts the swarm and slows downloads. Use a
+  **windowed** picker: rarest-first inside a window in front of the decode
+  cursor, and normal rarest-first beyond it.
+* Selective files: a piece that spans a selected and an unselected file must be
+  downloaded and hashed whole. Bytes for unselected files go to a small
+  `.rivet\pieces` boundary file, the only unavoidable scratch data, which is
+  deleted at the end.
+* Pieces map across multiple routed files and drives, so the writer takes
+  `(file, offset)` lists rather than assuming one file per piece.
+* Web seeds (BEP 19) let the HTTP engine fill pieces in hybrid mode. Mixed
+  sources must hash-verify identically.
+
+**Windows I/O quirks**
+* `NO_BUFFERING` needs sector-aligned offsets, lengths and buffer addresses,
+  and the tail goes through a buffered handle. Detect the sector size per
+  volume (4Kn and 512e drives exist).
+* `WRITE_THROUGH` (FUA) is slower on some consumer NVMe drives. Benchmark
+  `NO_BUFFERING` with and without it before choosing the default.
+* Long paths: always use the `\\?\` prefix internally.
+* FAT32 has a 4 GB file limit, and exFAT/FAT can't preallocate the same way.
+  The plan checks the filesystem as well as free space.
+* Defender scans on `CloseHandle`, which dominates many-small-file installs.
+  Close handles in parallel on a small pool.
+* Preallocating many small files costs more than it saves. Preallocate only
+  above ~1 MB.
+
+**Job Objects, CPU Sets, priorities**
+* `JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP` suspends threads for the rest of each
+  scheduling interval. That causes bursty stalls, which can collapse TCP
+  throughput. Internal back-off (fewer threads, paced work) does the main job,
+  and the Job Object is only the backstop.
+* The process may already be inside a job (some launchers, CI). Nested jobs
+  work on Windows 8+, but an outer job's limits win.
+* CPU Sets are a preference with only partial interaction with affinity, and
+  machines with >64 logical CPUs span processor groups. Use
+  `SetProcessDefaultCpuSets` and verify where threads actually run in tests.
+* EcoQoS (`ProcessPowerThrottling`) only fully takes effect on Windows 11. On
+  Windows 10 it is best-effort.
+* `PROCESS_MODE_BACKGROUND_BEGIN` sets I/O to *very low*, which can stall
+  completely under contention. That's acceptable for the "Background" profile,
+  but the UI must show "limited by background mode".
+* Limit tests at ±5–10%: CPU % is noisy on short runs. Tests run ≥20 s and
+  measure job CPU time via `QueryInformationJobObject`. The RAM cap is asserted
+  on private bytes, never on the OS file cache.
+
+**Other**
+* Many CDNs throttle or ban more than N connections per client. Default to a
+  maximum of 8, hard maximum 16, and back off on 429/503.
+* Servers that ignore Range return 200 with the full body. Detect this on the
+  first segment, cancel the others, and switch to a single stream.
+* Weak ETags can't be used with If-Range. Fall back to Last-Modified, or to no
+  resume, and say so.
+* Win32 dark mode for common controls (the list view header, scrollbars) uses
+  undocumented uxtheme ordinals. Owner-draw where possible, use the documented
+  DWM title-bar attribute, and accept light scrollbars if needed.
+* Unsigned exe: SmartScreen will warn. Code signing (ideally EV, or Azure
+  Trusted Signing) is a release task for you.
+* The benchmark against Chrome or Edge needs scripted downloads (CDP) plus
+  scripted extraction (Expand-Archive and 7-Zip) to be repeatable. It will
+  report results honestly, including the cases where the line or server is
+  the limit.
+
+---
+
+## 5. Milestone (a): single HTTP file to disk with resume
+
+Scope:
+* Workspace skeleton, release profile, `xtask dist` (build, strip, size check
+  < 3 MB, prints size).
+* `rivet-core`: `BufferPool`, `HttpSource` (single connection, h1/h2,
+  SChannel TLS), probe (size, ranges, validator), `FileSink` (preallocate,
+  positioned writes), streaming SHA-256/BLAKE3/CRC32 verifier, state file with
+  atomic writes, resume through If-Range, cancel with rollback of partial files.
+* CLI: `rivet-cli --url URL --dest DIR [--sha256 HEX] [--dry-run] [--silent]`,
+  with exit codes and a one-line live status.
+* Tests: unit tests (state file round-trip, corrupt state is ignored, hash
+  vectors). Integration tests against an in-process test server (hyper) with
+  Range on/off, ETag change between runs, connection drops at a random byte,
+  slow trickle. A crash test kills the child process mid-download, resumes and
+  checks the hash.
+* Bench: `rivet bench` compared with curl on a local server and one public
+  large file, reporting time-to-on-disk.
+
+Done when: all tests pass, a 1+ GB download resumes correctly after
+`taskkill /f`, the release exe is below 3 MB, and idle and active RAM are
+measured and reported.
+
+---
+
+## 5b. Milestone (b): parallel segments and mirrors (built)
+
+* **Engine** (`rivet-core/src/segmented.rs`): segments are owned by one
+  connection at a time. Idle connections take an unowned segment (lowest
+  offset first) or split the largest one in half, aligned to 64 KiB, never
+  below `min_split`. Bytes are committed under the scheduler lock, so a byte
+  is written exactly once even while ranges are being split. This is
+  property-tested with randomised reads, splits and steals.
+* **Adaptive count:** start at 4 and add one connection per 2 s while total
+  throughput rises by at least 10%, up to `--connections` (default 8, max 16).
+  If throughput drops by more than 10% after an add, remove that connection
+  and stop.
+* **Server connection limits** (429/503): the target is capped at the number
+  of connections the server is actually serving. No new connections open for
+  at least 3 s, or longer if Retry-After says so, and connections above the
+  target retire at their next segment boundary. A real public test server
+  that allows one connection per client showed why this matters. An earlier
+  version kept reopening rejected connections and ended up 7× slower than a
+  single stream. The fixed engine settles on one connection in about a second
+  with no retry storm.
+* **Mirrors:** probed with `Range: bytes=0-0` and used only if they report the
+  same size and support ranges. Each mirror keeps its own validator for
+  `If-Range`. New connections go to the best throughput per connection, with
+  unmeasured sources first. After 5 broken connections without a clean
+  segment finish, a mirror is dropped, provided other sources remain. A
+  redirect target answering 401/403/404/410 is re-resolved from the original
+  link (expired signed CDN URLs).
+* **Stalls:** a connection with no data for `stall_timeout` (10 s) has its
+  socket aborted and its segment returned to the pool.
+* **Abortable sockets** (`rivet-platform`): on Windows, `shutdown()` from
+  another thread doesn't wake a thread blocked in `recv`. Sockets therefore
+  poll every 250 ms below TLS and check an abort flag. Cancel and stall
+  handoff now take at most about 250 ms even on a dead connection. This also
+  fixed the milestone (a) cancel path.
+* **Resume** now tracks any set of byte ranges (`RangeSet`), not just a
+  prefix. Verification hashes strictly in order: out-of-order ranges are
+  re-read from the OS cache when the contiguous frontier reaches them, so it
+  needs no extra RAM.
+* **File changed mid-download** (primary answers an `If-Range` request with
+  200): the job stops, discards the part file and restarts once.
+
+Known limits and trade-offs:
+* When a range is split, the connection that loses the back half drops its
+  socket at the boundary. Whatever the server already sent is discarded, up
+  to one TCP window per split. Every dynamic-splitting downloader has this
+  cost.
+* There are no duplicate "endgame" requests. Splitting down to `min_split`
+  plus the stall handoff covers slow tails.
+* **Open question:** HTTP/2 support via the `h2` crate (~300 KB) for the rare
+  servers that only speak HTTP/2. Segmenting needs separate TCP connections
+  either way.
+* Writing far ahead in a preallocated file makes NTFS zero-fill the gap below
+  the furthest write, an extra write the OS cache mostly absorbs.
+  `SetFileValidData` (admin only, approved for large unbuffered files)
+  removes it. That arrives with the unbuffered writer.
+
+## 6. Build environment
+* Rust stable, `x86_64-pc-windows-msvc` target, with Visual Studio 2022 Build
+  Tools (C++ x64 workload) for the linker and the C parts of the hash crates.
+* Windows Smart App Control blocks the unsigned executables Cargo produces.
+  Develop with it off, or in a VM. Shipped binaries must be code-signed.

@@ -1,0 +1,1683 @@
+//! Download one file from one or more HTTP(S) sources straight to its final
+//! location, with resume.
+//!
+//! Pipeline: network (one or more connection threads) -> writer thread ->
+//! verifier thread, linked by bounded channels carrying pooled buffers. When
+//! the pool runs dry the network side stops reading its sockets, which is TCP
+//! backpressure, so memory never exceeds `buffers * buffer_size`.
+//!
+//! Servers that support byte ranges get the segmented engine
+//! ([`crate::segmented`]): parallel connections, mirrors and work stealing.
+//! Everything else uses one sequential stream.
+//!
+//! On-disk layout while running:
+//!   <dest>/<name>.rivet-part     the data, preallocated to full size, written in place
+//!   <dest>/.rivet/<key>.state    resume state (which byte ranges are on disk)
+//! On success the part file is renamed to <dest>/<name> (same volume, no copy).
+
+use crate::control::{Control, SockGuard, StopReason};
+use crate::error::{Error, ErrorKind, Result};
+use crate::hash::{Expected, HashAlgo, Hasher, to_hex};
+use crate::http::{BodyKind, Conn, Response, parse_content_range};
+use crate::names::{content_disposition_filename, sanitize_file_name};
+use crate::pool::{AlignedBuf, BufferPool};
+use crate::progress::{Event, Progress, Stage};
+use crate::rangeset::RangeSet;
+use crate::state::{ResumeState, Validator};
+use crate::url::{Scheme, Url};
+use crossbeam_channel::{Receiver, Sender, bounded};
+use rivet_platform::net::{self, ConnectError, NetOptions, Transport};
+use sha2::Digest;
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::Ordering::Relaxed;
+use std::time::{Duration, Instant};
+
+pub const STATE_DIR: &str = ".rivet";
+pub const PART_SUFFIX: &str = ".rivet-part";
+pub const MAX_CONNECTIONS: u32 = 16;
+const MAX_REDIRECTS: usize = 10;
+const USER_AGENT: &str = concat!("Rivet/", env!("CARGO_PKG_VERSION"));
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Overwrite {
+    Fail,
+    Skip,
+    Replace,
+}
+
+#[derive(Clone, Debug)]
+pub struct DownloadSpec {
+    pub url: String,
+    /// Other URLs serving the identical file. Each is probed and used only if
+    /// it reports the same size and supports byte ranges.
+    pub mirrors: Vec<String>,
+    pub dest_dir: PathBuf,
+    /// Output file name. Default: Content-Disposition, then the URL's last segment.
+    pub file_name: Option<String>,
+    pub expected: Option<Expected>,
+    pub overwrite: Overwrite,
+    /// Resume from existing partial data when possible (default true).
+    pub resume: bool,
+    pub net: NetOptions,
+    pub buffer_size: usize,
+    pub buffers: usize,
+    /// Upper bound on parallel connections (1 = a single stream). Max 16.
+    pub max_connections: u32,
+    /// Connections to start with; more are added while throughput keeps rising.
+    pub initial_connections: u32,
+    /// Never split a remaining range into pieces smaller than this.
+    pub min_split: u64,
+    /// A connection that receives nothing for this long hands its range to another.
+    pub stall_timeout: Duration,
+    /// Consecutive failed attempts (with no progress in between) before giving up.
+    pub max_retries: u32,
+    pub retry_base_delay: Duration,
+    /// How often written data is flushed and the resume state saved.
+    pub checkpoint_interval: Duration,
+}
+
+impl DownloadSpec {
+    pub fn new(url: impl Into<String>, dest_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            url: url.into(),
+            mirrors: Vec::new(),
+            dest_dir: dest_dir.into(),
+            file_name: None,
+            expected: None,
+            overwrite: Overwrite::Fail,
+            resume: true,
+            net: NetOptions::default(),
+            buffer_size: 1 << 20,
+            buffers: 16,
+            max_connections: 8,
+            initial_connections: 4,
+            min_split: 1 << 20,
+            stall_timeout: Duration::from_secs(10),
+            max_retries: 8,
+            retry_base_delay: Duration::from_millis(500),
+            checkpoint_interval: Duration::from_secs(3),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Outcome {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub elapsed: Duration,
+    /// Bytes that were already on disk from an earlier session.
+    pub resumed_from: u64,
+    pub digest: Option<(HashAlgo, Vec<u8>)>,
+    pub final_url: String,
+    /// The target existed and the overwrite policy was `Skip`.
+    pub skipped: bool,
+    /// Most parallel connections used at once.
+    pub peak_connections: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct MirrorPlan {
+    pub url: String,
+    pub usable: bool,
+    pub note: String,
+}
+
+/// What a dry run would do. Built from tiny ranged requests; nothing is written.
+#[derive(Clone, Debug)]
+pub struct Plan {
+    pub url: String,
+    pub hosts: Vec<String>,
+    pub final_url: String,
+    pub tls: bool,
+    pub total: Option<u64>,
+    pub ranges: bool,
+    pub resumable: bool,
+    pub file_name: String,
+    pub dest_path: PathBuf,
+    pub exists: bool,
+    pub free_space: Option<u64>,
+    pub resume_from: u64,
+    pub mirrors: Vec<MirrorPlan>,
+    /// Parallel connections the real run may use.
+    pub max_connections: u32,
+}
+
+impl Plan {
+    pub fn fits(&self) -> Option<bool> {
+        Some(self.free_space? >= self.total?.saturating_sub(self.resume_from))
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+pub fn url_key(url: &str) -> String {
+    to_hex(&sha2::Sha256::digest(url.as_bytes())[..8])
+}
+
+pub fn state_path(dest_dir: &Path, url: &str) -> PathBuf {
+    dest_dir
+        .join(STATE_DIR)
+        .join(format!("{}.state", url_key(url)))
+}
+
+fn part_path(dest_dir: &Path, name: &str) -> PathBuf {
+    dest_dir.join(format!("{name}{PART_SUFFIX}"))
+}
+
+/// A connection plus its registration with [`Control`] (unregistered on drop).
+pub(crate) struct Link<'a> {
+    pub c: Conn<Transport>,
+    pub guard: SockGuard<'a>,
+}
+
+/// Outcome of one failed request attempt.
+pub(crate) enum Fail {
+    Retry {
+        err: Error,
+        after: Option<Duration>,
+        status: Option<u16>,
+    },
+    Fatal(Error),
+    /// 401/403/404/410. If we reached the URL through a redirect, the
+    /// redirect target may simply have expired (signed CDN links).
+    Gone(Error),
+    /// 416 when resuming: the stored offset is past the server's file.
+    RangeNotSatisfiable,
+}
+
+pub(crate) fn fail_to_error(f: Fail) -> Error {
+    match f {
+        Fail::Retry { err, .. } | Fail::Fatal(err) | Fail::Gone(err) => err,
+        Fail::RangeNotSatisfiable => Error::new(
+            ErrorKind::Http,
+            "The server rejected the requested byte range",
+        ),
+    }
+}
+
+pub(crate) struct Accepted {
+    pub start: u64,
+    pub total: Option<u64>,
+    pub ranges: bool,
+    pub validator: Validator,
+    pub cd_name: Option<String>,
+    pub final_url: Url,
+}
+
+pub(crate) enum Msg {
+    Data {
+        offset: u64,
+        len: usize,
+        buf: AlignedBuf,
+    },
+    /// Data restarts at offset 0 (server sent the whole file again).
+    Reset,
+}
+
+pub(crate) struct Job<'a> {
+    pub spec: &'a DownloadSpec,
+    pub url: Url,
+    pub progress: &'a Progress,
+    pub control: &'a Control,
+    pub events: &'a (dyn Fn(Event) + Sync),
+}
+
+impl<'a> Job<'a> {
+    /// One request attempt starting at `url`, following redirects. `reuse` is
+    /// tried first. If it turns out to be dead (closed keep-alive), a fresh
+    /// connection is made.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn request(
+        &self,
+        start_url: &Url,
+        start: u64,
+        range_end: Option<u64>,
+        if_range: Option<&str>,
+        send_range: bool,
+        announce: bool,
+        mut reuse: Option<Link<'a>>,
+    ) -> std::result::Result<(Link<'a>, Response, Accepted), Fail> {
+        let mut url = start_url.clone();
+        let range = match range_end {
+            Some(e) => format!("bytes={start}-{e}"),
+            None => format!("bytes={start}-"),
+        };
+        let mut headers: Vec<(&str, &str)> = vec![
+            ("User-Agent", USER_AGENT),
+            ("Accept", "*/*"),
+            ("Accept-Encoding", "identity"),
+        ];
+        if send_range {
+            headers.push(("Range", &range));
+            if let Some(v) = if_range {
+                headers.push(("If-Range", v));
+            }
+        }
+        for hop in 0..=MAX_REDIRECTS {
+            if let Some(r) = self.control.stopped() {
+                return Err(Fail::Fatal(stopped_error(r)));
+            }
+            let tls = url.scheme == Scheme::Https;
+            if announce {
+                (self.events)(Event::Host {
+                    host: url.host.clone(),
+                    tls,
+                    redirect: hop > 0,
+                });
+            }
+            let mut sent = None;
+            // A stale keep-alive connection fails here; reconnect below.
+            if let Some(mut l) = reuse.take()
+                && l.c.send_request("GET", &url, &headers).is_ok()
+                && let Ok(r) = l.c.read_response(false)
+            {
+                sent = Some((l, r));
+            }
+            let (mut link, resp) = match sent {
+                Some(x) => x,
+                None => {
+                    let (io, handle) = net::connect(&url.host, url.port, tls, &self.spec.net)
+                        .map_err(|e| connect_fail(&url, e))?;
+                    let guard = self.control.register(handle);
+                    let mut link = Link {
+                        c: Conn::new(io),
+                        guard,
+                    };
+                    let resp = link
+                        .c
+                        .send_request("GET", &url, &headers)
+                        .and_then(|_| link.c.read_response(false))
+                        .map_err(|e| Fail::Retry {
+                            err: Error::io(
+                                ErrorKind::Network,
+                                format!("No usable response from {}", url.host),
+                                e,
+                            ),
+                            after: None,
+                            status: None,
+                        })?;
+                    (link, resp)
+                }
+            };
+
+            if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+                let loc = resp.header("location").ok_or_else(|| {
+                    Fail::Fatal(Error::new(
+                        ErrorKind::Http,
+                        format!("{} sent a redirect without a target", url.host),
+                    ))
+                })?;
+                let next = url.join(loc).map_err(|m| {
+                    Fail::Fatal(Error::new(ErrorKind::Http, format!("Bad redirect: {m}")))
+                })?;
+                if url.scheme == Scheme::Https && next.scheme == Scheme::Http {
+                    return Err(Fail::Fatal(Error::new(
+                        ErrorKind::Http,
+                        format!(
+                            "{} redirected from HTTPS to insecure HTTP ({next}). Rivet refuses this downgrade; get an HTTPS link from the publisher.",
+                            url.host
+                        ),
+                    )));
+                }
+                // Reuse the connection for a same-origin redirect if possible.
+                let mut tmp = [0u8; 4096];
+                while link.c.read_body(&mut tmp).map(|n| n > 0).unwrap_or(false) {}
+                if link.c.reusable()
+                    && next.host == url.host
+                    && next.port == url.port
+                    && next.scheme == url.scheme
+                {
+                    reuse = Some(link);
+                }
+                url = next;
+                continue;
+            }
+            let acc = accept(&resp, start, send_range, if_range.is_some(), &url)?;
+            return Ok((link, resp, acc));
+        }
+        Err(Fail::Fatal(Error::new(
+            ErrorKind::Http,
+            format!(
+                "Too many redirects (more than {MAX_REDIRECTS}) starting from {}",
+                start_url
+            ),
+        )))
+    }
+
+    /// Request the primary URL with retry and backoff until it succeeds, fails
+    /// fatally, or is stopped.
+    fn request_retrying(
+        &self,
+        start: u64,
+        if_range: Option<&str>,
+        attempts: &mut u32,
+    ) -> std::result::Result<(Link<'a>, Accepted), Fail> {
+        let mut send_range = true;
+        loop {
+            match self.request(&self.url, start, None, if_range, send_range, true, None) {
+                Ok((link, resp, acc)) => {
+                    // 416 at offset 0 means an empty file: ask again without Range.
+                    if resp.status == 416 {
+                        if start == 0 && send_range {
+                            send_range = false;
+                            continue;
+                        }
+                        return Err(Fail::RangeNotSatisfiable);
+                    }
+                    return Ok((link, acc));
+                }
+                Err(Fail::Retry { err, after, .. }) => {
+                    *attempts += 1;
+                    if *attempts > self.spec.max_retries {
+                        return Err(Fail::Fatal(Error {
+                            message: format!(
+                                "{} (gave up after {} attempts). Check your connection and run the same command again to resume",
+                                err.message, attempts
+                            ),
+                            ..err
+                        }));
+                    }
+                    self.backoff(*attempts, after, &err.to_string())?;
+                }
+                Err(f) => return Err(f),
+            }
+        }
+    }
+
+    pub(crate) fn backoff(
+        &self,
+        attempt: u32,
+        after: Option<Duration>,
+        reason: &str,
+    ) -> std::result::Result<(), Fail> {
+        let delay = self.retry_delay(attempt, after);
+        self.progress.retries.fetch_add(1, Relaxed);
+        self.progress.set_stage(Stage::Retrying);
+        (self.events)(Event::Retry {
+            attempt,
+            delay_ms: delay.as_millis() as u64,
+            reason: reason.to_string(),
+        });
+        self.sleep(delay)
+    }
+
+    pub(crate) fn retry_delay(&self, attempt: u32, after: Option<Duration>) -> Duration {
+        let exp = self
+            .spec
+            .retry_base_delay
+            .saturating_mul(1 << attempt.saturating_sub(1).min(5));
+        after
+            .map(|a| a.min(Duration::from_secs(60)))
+            .unwrap_or(exp.min(Duration::from_secs(15)))
+    }
+
+    /// Sleep, waking early (with an error) if the job is stopped.
+    pub(crate) fn sleep(&self, d: Duration) -> std::result::Result<(), Fail> {
+        let until = Instant::now() + d;
+        while Instant::now() < until {
+            if let Some(r) = self.control.stopped() {
+                return Err(Fail::Fatal(stopped_error(r)));
+            }
+            std::thread::sleep(
+                Duration::from_millis(20).min(until.saturating_duration_since(Instant::now())),
+            );
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn stopped_error(r: StopReason) -> Error {
+    match r {
+        StopReason::Interrupt => Error::new(ErrorKind::Interrupted, "Stopped"),
+        StopReason::Cancel => Error::new(ErrorKind::Cancelled, "Cancelled"),
+    }
+}
+
+fn connect_fail(url: &Url, e: ConnectError) -> Fail {
+    let retry = |err| Fail::Retry {
+        err,
+        after: None,
+        status: None,
+    };
+    match e {
+        ConnectError::Resolve(e) => retry(Error::io(
+            ErrorKind::Network,
+            format!(
+                "Couldn't find the server \"{}\". Check the link and your internet connection",
+                url.host
+            ),
+            e,
+        )),
+        ConnectError::Connect(e) => retry(Error::io(
+            ErrorKind::Network,
+            format!("Couldn't connect to {}:{}", url.host, url.port),
+            e,
+        )),
+        // Certificate problems are not retried: they won't fix themselves, and
+        // Rivet never offers to skip the check.
+        ConnectError::Tls(e) => Fail::Fatal(Error::io(
+            ErrorKind::Tls,
+            format!(
+                "Secure connection to {} failed: its certificate isn't trusted or TLS negotiation failed. Rivet never skips certificate checks",
+                url.host
+            ),
+            e,
+        )),
+    }
+}
+
+fn accept(
+    resp: &Response,
+    start: u64,
+    sent_range: bool,
+    sent_if_range: bool,
+    url: &Url,
+) -> std::result::Result<Accepted, Fail> {
+    let validator = Validator::from_headers(resp.header("etag"), resp.header("last-modified"));
+    let cd_name = resp
+        .header("content-disposition")
+        .and_then(content_disposition_filename);
+    let accept_ranges = resp
+        .header("accept-ranges")
+        .is_some_and(|v| v.eq_ignore_ascii_case("bytes"));
+    let mk = |start, total, ranges| Accepted {
+        start,
+        total,
+        ranges,
+        validator: validator.clone(),
+        cd_name: cd_name.clone(),
+        final_url: url.clone(),
+    };
+    match resp.status {
+        206 => {
+            let (s, _e, total) = resp
+                .header("content-range")
+                .and_then(parse_content_range)
+                .ok_or_else(|| {
+                    Fail::Fatal(Error::new(
+                        ErrorKind::Http,
+                        format!(
+                            "{} sent a partial response without a valid Content-Range",
+                            url.host
+                        ),
+                    ))
+                })?;
+            if s != start {
+                return Err(Fail::Fatal(Error::new(
+                    ErrorKind::Http,
+                    format!(
+                        "{} returned bytes from {s} when {start} was requested",
+                        url.host
+                    ),
+                )));
+            }
+            Ok(mk(start, total, true))
+        }
+        200 => {
+            let total = match resp.body {
+                BodyKind::Length(n) => Some(n),
+                _ => None,
+            };
+            // A 200 to a plain Range request means no range support. A 200 to an
+            // If-Range request means the file changed; ranges may still work.
+            Ok(mk(
+                0,
+                total,
+                (!sent_range || sent_if_range) && accept_ranges,
+            ))
+        }
+        416 => Ok(mk(
+            start,
+            resp.header("content-range")
+                .and_then(crate::http::parse_unsatisfied_range),
+            true,
+        )),
+        s => {
+            let host = &url.host;
+            let retry_after = resp
+                .header("retry-after")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(Duration::from_secs);
+            let msg = match s {
+                404 | 410 => format!(
+                    "The server says the file doesn't exist ({s} from {host}). Check the link"
+                ),
+                401 | 403 => format!(
+                    "Access denied ({s} from {host}). The link may have expired or need a login"
+                ),
+                429 => format!("{host} is rate-limiting requests (429)"),
+                500..=599 => format!("{host} had a server error ({s} {})", resp.reason),
+                _ => format!("Unexpected response {s} {} from {host}", resp.reason),
+            };
+            let err = Error::new(ErrorKind::Http, msg);
+            match s {
+                408 | 429 | 500 | 502 | 503 | 504 => Err(Fail::Retry {
+                    err,
+                    after: retry_after,
+                    status: Some(s),
+                }),
+                401 | 403 | 404 | 410 => Err(Fail::Gone(err)),
+                _ => Err(Fail::Fatal(err)),
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+/// Dry run: tiny ranged requests (`Range: bytes=0-0`), nothing written to disk.
+pub fn plan(spec: &DownloadSpec, control: &Control) -> Result<Plan> {
+    let url = Url::parse(&spec.url).map_err(|m| Error::new(ErrorKind::Usage, m))?;
+    let hosts = Mutex::new(Vec::new());
+    let on_event = |e: Event| {
+        if let Event::Host { host, .. } = e {
+            hosts.lock().unwrap().push(host);
+        }
+    };
+    let progress = Progress::default();
+    let job = Job {
+        spec,
+        url: url.clone(),
+        progress: &progress,
+        control,
+        events: &on_event,
+    };
+    let (_link, resp, acc) = job
+        .request(&url, 0, Some(0), None, true, true, None)
+        .map_err(fail_to_error)?;
+    // 206: total from Content-Range. 200: Content-Length. 416: empty file.
+    let total = if resp.status == 416 {
+        Some(0)
+    } else {
+        acc.total
+    };
+    let mut mirrors = Vec::new();
+    for m in &spec.mirrors {
+        let note = |usable, note: String| MirrorPlan {
+            url: m.clone(),
+            usable,
+            note,
+        };
+        let mp = match Url::parse(m) {
+            Err(e) => note(false, e),
+            Ok(mu) => match job.request(&mu, 0, Some(0), None, true, false, None) {
+                Ok((_, r, a)) if r.status == 206 && a.total == total => {
+                    note(true, format!("same size, ranges supported ({})", mu.host))
+                }
+                Ok((_, r, a)) if r.status == 206 => note(
+                    false,
+                    format!(
+                        "different size ({} vs {}): not the same file",
+                        a.total.map(human).unwrap_or("?".into()),
+                        total.map(human).unwrap_or("?".into())
+                    ),
+                ),
+                Ok(_) => note(false, "doesn't support byte ranges".into()),
+                Err(f) => note(false, fail_to_error(f).to_string()),
+            },
+        };
+        mirrors.push(mp);
+    }
+    let prev =
+        ResumeState::load(&state_path(&spec.dest_dir, &spec.url)).filter(|s| s.url == spec.url);
+    let file_name = choose_name(spec, prev.as_ref(), &acc);
+    let dest_path = spec.dest_dir.join(&file_name);
+    let resume_from = prev
+        .as_ref()
+        .filter(|s| {
+            spec.resume && s.ranges && s.validator != Validator::None && s.file_name == file_name
+        })
+        .map(|s| RangeSet::from_ranges(&s.done).len())
+        .unwrap_or(0);
+    let segmented = acc.ranges && total.is_some_and(|t| t >= 2 * spec.min_split);
+    Ok(Plan {
+        url: spec.url.clone(),
+        hosts: hosts.lock().unwrap().clone(),
+        final_url: acc.final_url.to_string(),
+        tls: acc.final_url.scheme == Scheme::Https,
+        total,
+        ranges: acc.ranges,
+        resumable: acc.ranges && acc.validator != Validator::None,
+        exists: dest_path.exists(),
+        dest_path,
+        file_name,
+        free_space: rivet_platform::storage::free_space(&spec.dest_dir).ok(),
+        resume_from,
+        mirrors,
+        max_connections: if segmented {
+            spec.max_connections.clamp(1, MAX_CONNECTIONS)
+        } else {
+            1
+        },
+    })
+}
+
+fn choose_name(spec: &DownloadSpec, prev: Option<&ResumeState>, acc: &Accepted) -> String {
+    if let Some(n) = &spec.file_name {
+        return sanitize_file_name(n);
+    }
+    if let Some(p) = prev {
+        return p.file_name.clone();
+    }
+    let raw = acc
+        .cd_name
+        .clone()
+        .or_else(|| acc.final_url.file_name_hint())
+        .or_else(|| Url::parse(&spec.url).ok().and_then(|u| u.file_name_hint()))
+        .unwrap_or_default();
+    sanitize_file_name(&raw)
+}
+
+/// Download one file. `events` gets infrequent notices (hosts, retries,
+/// resume). Progress counters update live.
+pub fn download(
+    spec: &DownloadSpec,
+    progress: &Progress,
+    control: &Control,
+    events: &(dyn Fn(Event) + Sync),
+) -> Result<Outcome> {
+    let mut restarted = false;
+    loop {
+        match download_once(spec, progress, control, events) {
+            Err(e) if e.kind == ErrorKind::Changed && !restarted => {
+                restarted = true;
+                events(Event::Restarted {
+                    reason: "the file changed on the server during the download".into(),
+                });
+                let sp = state_path(&spec.dest_dir, &spec.url);
+                if let Some(st) = ResumeState::load(&sp) {
+                    let _ = fs::remove_file(part_path(&spec.dest_dir, &st.file_name));
+                }
+                let _ = fs::remove_file(&sp);
+            }
+            r => return r,
+        }
+    }
+}
+
+fn download_once(
+    spec: &DownloadSpec,
+    progress: &Progress,
+    control: &Control,
+    events: &(dyn Fn(Event) + Sync),
+) -> Result<Outcome> {
+    let started = Instant::now();
+    let url = Url::parse(&spec.url).map_err(|m| Error::new(ErrorKind::Usage, m))?;
+    for m in &spec.mirrors {
+        Url::parse(m).map_err(|e| Error::new(ErrorKind::Usage, format!("mirror {m}: {e}")))?;
+    }
+    let dest = &spec.dest_dir;
+    if dest.is_file() {
+        return Err(Error::new(
+            ErrorKind::Usage,
+            format!("Destination {} is a file, not a folder", dest.display()),
+        ));
+    }
+    let created_dest = !dest.exists();
+    fs::create_dir_all(dest).map_err(|e| {
+        Error::disk(
+            format!("Couldn't create destination folder {}", dest.display()),
+            e,
+        )
+    })?;
+    let spath = state_path(dest, &spec.url);
+    let job = Job {
+        spec,
+        url,
+        progress,
+        control,
+        events,
+    };
+    progress.set_stage(Stage::Connecting);
+
+    // ---- Previous session? ------------------------------------------------
+    let mut prev = ResumeState::load(&spath).filter(|s| s.url == spec.url);
+    if let Some(p) = &prev {
+        let forced_name = spec.file_name.as_deref().map(sanitize_file_name);
+        if !spec.resume || forced_name.is_some_and(|n| n != p.file_name) {
+            let _ = fs::remove_file(part_path(dest, &p.file_name));
+            let _ = fs::remove_file(&spath);
+            prev = None;
+        }
+    }
+    let mut done = RangeSet::new();
+    if let Some(p) = &prev {
+        let part_len = fs::metadata(part_path(dest, &p.file_name))
+            .map(|m| m.len())
+            .ok();
+        let stored = RangeSet::from_ranges(&p.done);
+        let max_end = stored.ranges().last().map(|r| r.1).unwrap_or(0);
+        match part_len {
+            None => prev = None,
+            Some(len) if !stored.is_empty() && len >= max_end && p.ranges && p.total.is_some() => {
+                if p.validator != Validator::None {
+                    done = stored;
+                } else {
+                    events(Event::Restarted {
+                        reason: "the server gave no ETag or Last-Modified, so partial data can't be resumed safely".into(),
+                    });
+                }
+            }
+            Some(_) => {}
+        }
+    }
+
+    // ---- First response ------------------------------------------------------
+    let mut attempts = 0u32;
+    let first_gap = prev
+        .as_ref()
+        .and_then(|p| p.total)
+        .and_then(|t| done.gaps(t).first().map(|g| g.0));
+    let complete_on_disk = !done.is_empty() && first_gap.is_none();
+    let resume_at = first_gap.filter(|_| !done.is_empty()).unwrap_or(0);
+    let (link, acc) = if complete_on_disk {
+        let p = prev.as_ref().unwrap();
+        let acc = Accepted {
+            start: p.total.unwrap(),
+            total: p.total,
+            ranges: p.ranges,
+            validator: p.validator.clone(),
+            cd_name: None,
+            final_url: Url::parse(&p.final_url).unwrap_or_else(|_| job.url.clone()),
+        };
+        (None, acc)
+    } else {
+        let if_range = prev
+            .as_ref()
+            .and_then(|p| p.validator.header_value().map(str::to_string));
+        let if_range = if_range.as_deref().filter(|_| !done.is_empty());
+        match job.request_retrying(resume_at, if_range, &mut attempts) {
+            Ok((l, a)) => (Some(l), a),
+            Err(Fail::RangeNotSatisfiable) => {
+                events(Event::Restarted {
+                    reason: "the server's file is now smaller than the partial download".into(),
+                });
+                done.clear();
+                let (l, a) = job
+                    .request_retrying(0, None, &mut attempts)
+                    .map_err(fail_to_error)?;
+                (Some(l), a)
+            }
+            Err(f) => return Err(fail_to_error(f)),
+        }
+    };
+
+    // Did the resume hold?
+    if !done.is_empty() && !complete_on_disk {
+        let p = prev.as_ref().unwrap();
+        let same = acc.start == resume_at
+            && acc.total == p.total
+            && (acc.validator == Validator::None || acc.validator == p.validator);
+        if same {
+            events(Event::Resumed { from: done.len() });
+        } else {
+            events(Event::Restarted {
+                reason: "the file on the server changed since the last attempt".into(),
+            });
+            done.clear();
+            if acc.start != 0 {
+                // Got 206 for the old offset of a changed file: re-request from 0.
+                drop(link);
+                let (l, a) = job
+                    .request_retrying(0, None, &mut attempts)
+                    .map_err(fail_to_error)?;
+                return finish(job, prev, Some(l), a, done, created_dest, started, attempts);
+            }
+        }
+    } else if complete_on_disk {
+        events(Event::Resumed { from: done.len() });
+    }
+    finish(job, prev, link, acc, done, created_dest, started, attempts)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish<'a>(
+    job: Job<'a>,
+    prev: Option<ResumeState>,
+    link: Option<Link<'a>>,
+    acc: Accepted,
+    done: RangeSet,
+    created_dest: bool,
+    started: Instant,
+    mut attempts: u32,
+) -> Result<Outcome> {
+    let spec = job.spec;
+    let dest = &spec.dest_dir;
+    let spath = state_path(dest, &spec.url);
+    let progress = job.progress;
+
+    let file_name = choose_name(spec, prev.as_ref(), &acc);
+    // A previous part under another name (e.g. Content-Disposition changed) is stale.
+    if let Some(p) = &prev
+        && p.file_name != file_name
+    {
+        let _ = fs::remove_file(part_path(dest, &p.file_name));
+    }
+    let final_path = dest.join(&file_name);
+    let ppath = part_path(dest, &file_name);
+    let rollback = |keep_state: bool| {
+        let _ = fs::remove_file(&ppath);
+        if !keep_state {
+            let _ = fs::remove_file(&spath);
+            let _ = fs::remove_file(spath.with_extension("state.tmp"));
+            let _ = fs::remove_dir(dest.join(STATE_DIR));
+            if created_dest {
+                let _ = fs::remove_dir(dest);
+            }
+        }
+    };
+
+    // ---- Overwrite policy --------------------------------------------------
+    if final_path.is_dir() {
+        return Err(Error::new(
+            ErrorKind::Exists,
+            format!(
+                "{} is a folder; choose another file name",
+                final_path.display()
+            ),
+        ));
+    }
+    if final_path.exists() {
+        match spec.overwrite {
+            Overwrite::Fail => {
+                return Err(Error::new(
+                    ErrorKind::Exists,
+                    format!(
+                        "{} already exists. Use --overwrite replace or --overwrite skip",
+                        final_path.display()
+                    ),
+                ));
+            }
+            Overwrite::Skip => {
+                rollback(false);
+                return Ok(Outcome {
+                    path: final_path,
+                    bytes: 0,
+                    elapsed: started.elapsed(),
+                    resumed_from: 0,
+                    digest: None,
+                    final_url: acc.final_url.to_string(),
+                    skipped: true,
+                    peak_connections: 0,
+                });
+            }
+            Overwrite::Replace => {}
+        }
+    }
+
+    // ---- Free space -------------------------------------------------------
+    let part_len = fs::metadata(&ppath).map(|m| m.len()).unwrap_or(0);
+    if let Some(total) = acc.total {
+        let needed = total.saturating_sub(if done.is_empty() { 0 } else { part_len });
+        if let Ok(free) = rivet_platform::storage::free_space(dest)
+            && free < needed
+        {
+            return Err(Error::new(
+                ErrorKind::DiskFull,
+                format!(
+                    "Not enough space in {}: need {}, only {} free. Free some space or choose another destination",
+                    dest.display(),
+                    human(needed),
+                    human(free)
+                ),
+            ));
+        }
+    }
+
+    // ---- Part file + initial state ----------------------------------------------
+    let file = open_part(&ppath, !done.is_empty(), acc.total)
+        .map_err(|e| Error::disk(format!("Couldn't create {}", ppath.display()), e))?;
+    let mut state = ResumeState {
+        url: spec.url.clone(),
+        final_url: acc.final_url.to_string(),
+        file_name: file_name.clone(),
+        total: acc.total,
+        validator: acc.validator.clone(),
+        ranges: acc.ranges,
+        done: done.ranges().to_vec(),
+    };
+    state.save_atomic(&spath).map_err(|e| {
+        Error::disk(
+            format!("Couldn't save resume state in {}", spath.display()),
+            e,
+        )
+    })?;
+
+    let resumed = done.len();
+    progress
+        .total
+        .store(acc.total.unwrap_or(crate::progress::UNKNOWN), Relaxed);
+    progress.resumed_from.store(resumed, Relaxed);
+    progress.written.store(resumed, Relaxed);
+    progress.verified.store(0, Relaxed);
+
+    let max_conns = spec.max_connections.clamp(1, MAX_CONNECTIONS) as usize;
+    let segmented = link.is_some()
+        && acc.ranges
+        && max_conns > 1
+        && acc.total.is_some_and(|t| t >= 2 * spec.min_split);
+    let buffers = if segmented {
+        spec.buffers.max(2 * max_conns + 4)
+    } else {
+        spec.buffers
+    };
+    let pool = BufferPool::new(spec.buffer_size, buffers);
+    let (to_writer, writer_rx) = bounded::<Msg>(buffers);
+    let (to_verifier, verifier_rx) = match &spec.expected {
+        Some(_) => {
+            let (t, r) = bounded::<Msg>(buffers);
+            (Some(t), Some(r))
+        }
+        None => (None, None),
+    };
+    let written = Mutex::new(done.clone());
+
+    // ---- Run the pipeline -----------------------------------------------------
+    let mut total = acc.total;
+    let mut ranges = acc.ranges;
+    let mut validator = acc.validator.clone();
+    let mut peak = 0u32;
+    let (net_result, writer_result, verify_result) = std::thread::scope(|s| {
+        let writer = {
+            let pool = pool.clone();
+            let (file, state, spath, written) = (&file, &mut state, &spath, &written);
+            std::thread::Builder::new()
+                .name("rivet-writer".into())
+                .stack_size(256 * 1024)
+                .spawn_scoped(s, move || {
+                    let r = writer_loop(
+                        file,
+                        writer_rx,
+                        to_verifier,
+                        &pool,
+                        progress,
+                        state,
+                        spath,
+                        spec.checkpoint_interval,
+                        written,
+                    );
+                    if r.is_err() {
+                        pool.close(); // unblock producers waiting for buffers
+                    }
+                    r
+                })
+                .expect("spawn writer")
+        };
+        let verifier = verifier_rx.map(|rx| {
+            let algo = spec.expected.as_ref().unwrap().algo;
+            let pool = pool.clone();
+            let (ppath, written) = (&ppath, &written);
+            std::thread::Builder::new()
+                .name("rivet-verify".into())
+                .stack_size(256 * 1024)
+                .spawn_scoped(s, move || {
+                    verifier_loop(algo, ppath, rx, &pool, progress, written)
+                })
+                .expect("spawn verifier")
+        });
+
+        progress.set_stage(Stage::Downloading);
+        let net_result = if segmented {
+            let r = crate::segmented::run(
+                &job,
+                link.unwrap(),
+                &acc,
+                &to_writer,
+                &pool,
+                acc.total.unwrap(),
+                &done,
+                max_conns,
+            );
+            peak = r.1;
+            r.0
+        } else {
+            peak = link.is_some() as u32;
+            progress.connections.store(link.is_some() as u32, Relaxed);
+            network_loop(
+                &job,
+                link,
+                &to_writer,
+                &pool,
+                acc.start,
+                &mut total,
+                &mut ranges,
+                &mut validator,
+                &mut attempts,
+                &file,
+            )
+        };
+        progress.connections.store(0, Relaxed);
+        drop(to_writer);
+        let w = writer.join().expect("writer panicked");
+        let v = verifier.map(|h| h.join().expect("verifier panicked"));
+        (net_result, w, v)
+    });
+    let written = written.into_inner().unwrap();
+
+    // ---- Outcome ----------------------------------------------------------------
+    if let Err(e) = writer_result {
+        // Keep partial data: a disk error is often fixable (free space) and resumable.
+        return Err(Error::disk(
+            format!("Writing {} failed", ppath.display()),
+            e,
+        ));
+    }
+    if let Err(e) = net_result {
+        match e.kind {
+            ErrorKind::Cancelled => {
+                drop(file);
+                rollback(false);
+                return Err(Error::new(
+                    ErrorKind::Cancelled,
+                    "Cancelled; the partial download was removed",
+                ));
+            }
+            ErrorKind::Changed => {
+                drop(file);
+                rollback(true);
+                return Err(e);
+            }
+            _ => {
+                // Interrupt, or network failure after retries: checkpoint for resume.
+                let _ = file.sync_data();
+                state.total = total;
+                state.ranges = ranges;
+                state.validator = validator.clone();
+                state.done = written.ranges().to_vec();
+                let _ = state.save_atomic(&spath);
+                let resumable = ranges && validator != Validator::None && total.is_some();
+                let tail = if resumable {
+                    "Run the same command again to resume."
+                } else {
+                    "This server doesn't support resuming, so the next run starts over."
+                };
+                let message = if e.kind == ErrorKind::Interrupted {
+                    format!(
+                        "Stopped at {} of {}. {tail}",
+                        human(written.len()),
+                        total.map(human).unwrap_or("?".into())
+                    )
+                } else {
+                    format!("{}. {tail}", e.message)
+                };
+                return Err(Error { message, ..e });
+            }
+        }
+    }
+
+    let end = match total {
+        Some(t) => {
+            if !written.covers(0, t) {
+                return Err(Error::new(
+                    ErrorKind::Network,
+                    format!(
+                        "Download incomplete: {} of {} bytes on disk",
+                        written.len(),
+                        t
+                    ),
+                ));
+            }
+            t
+        }
+        None => written.ranges().last().map(|r| r.1).unwrap_or(0),
+    };
+    // Unknown size, or the size changed mid-download: trim to what was written.
+    if file.metadata().map(|m| m.len()).unwrap_or(end) != end {
+        file.set_len(end)
+            .map_err(|e| Error::disk("Couldn't set final file size", e))?;
+    }
+
+    let digest = match (verify_result, &spec.expected) {
+        (Some(Ok((d, hashed))), Some(exp)) => {
+            if hashed != end {
+                return Err(Error::new(
+                    ErrorKind::Integrity,
+                    format!("Verification covered {hashed} of {end} bytes"),
+                ));
+            }
+            if d != exp.digest {
+                drop(file);
+                rollback(false);
+                return Err(Error::new(
+                    ErrorKind::Integrity,
+                    format!(
+                        "{} mismatch: expected {}, got {}. The download is corrupt or the hash you gave is wrong; the partial file was removed",
+                        exp.algo.name(),
+                        to_hex(&exp.digest),
+                        to_hex(&d)
+                    ),
+                ));
+            }
+            Some((exp.algo, d))
+        }
+        (Some(Err(e)), _) => {
+            return Err(Error::disk(
+                "Verification couldn't read the downloaded data",
+                e,
+            ));
+        }
+        _ => None,
+    };
+
+    // ---- Finalize: one flush, then rename into place --------------------------------
+    progress.set_stage(Stage::Finalizing);
+    file.sync_all()
+        .map_err(|e| Error::disk(format!("Flushing {} failed", ppath.display()), e))?;
+    drop(file);
+    if final_path.exists() && spec.overwrite != Overwrite::Replace {
+        return Err(Error::new(
+            ErrorKind::Exists,
+            format!(
+                "{} appeared while downloading; not replacing it",
+                final_path.display()
+            ),
+        ));
+    }
+    fs::rename(&ppath, &final_path).map_err(|e| {
+        Error::disk(
+            format!(
+                "Couldn't move the download into place as {}",
+                final_path.display()
+            ),
+            e,
+        )
+    })?;
+    let _ = fs::remove_file(&spath);
+    let _ = fs::remove_dir(dest.join(STATE_DIR));
+    progress.set_stage(Stage::Done);
+    Ok(Outcome {
+        path: final_path,
+        bytes: end,
+        elapsed: started.elapsed(),
+        resumed_from: resumed,
+        digest,
+        final_url: acc.final_url.to_string(),
+        skipped: false,
+        peak_connections: peak,
+    })
+}
+
+fn open_part(path: &Path, resuming: bool, total: Option<u64>) -> io::Result<File> {
+    let mut oo = OpenOptions::new();
+    oo.read(true).write(true).create(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        oo.custom_flags(rivet_platform::storage::SEQUENTIAL_WRITE_FLAGS);
+    }
+    let f = oo.open(path)?;
+    if !resuming {
+        f.set_len(0)?;
+    }
+    if let Some(t) = total
+        && f.metadata()?.len() != t
+    {
+        // Allocates the clusters now: fails early if the disk is full and
+        // keeps the file contiguous.
+        f.set_len(t)?;
+    }
+    Ok(f)
+}
+
+/// Single sequential stream (no range support, unknown size, or one connection).
+#[allow(clippy::too_many_arguments)]
+fn network_loop<'a>(
+    job: &Job<'a>,
+    mut link: Option<Link<'a>>,
+    to_writer: &Sender<Msg>,
+    pool: &BufferPool,
+    start: u64,
+    total: &mut Option<u64>,
+    ranges: &mut bool,
+    validator: &mut Validator,
+    attempts: &mut u32,
+    file: &File,
+) -> Result<()> {
+    let progress = job.progress;
+    let control = job.control;
+    let mut offset = start;
+    let mut offset_at_failure = u64::MAX;
+    loop {
+        if total.is_some_and(|t| offset >= t) {
+            return Ok(());
+        }
+        let mut l = match link.take() {
+            Some(l) => l,
+            None => {
+                // (Re)connect. Ranged continuation when the server allows it,
+                // otherwise start over at 0.
+                let resumable = *ranges && total.is_some();
+                let from = if resumable { offset } else { 0 };
+                let if_range = validator.header_value().map(str::to_string);
+                match job.request_retrying(from, if_range.as_deref().filter(|_| from > 0), attempts)
+                {
+                    Ok((l, acc)) => {
+                        progress.set_stage(Stage::Downloading);
+                        if acc.start != offset
+                            || acc.total != *total
+                            || (from > 0
+                                && acc.validator != *validator
+                                && acc.validator != Validator::None)
+                        {
+                            if offset > 0 {
+                                (job.events)(Event::Restarted {
+                                    reason: if resumable {
+                                        "the file on the server changed during the download".into()
+                                    } else {
+                                        "the server doesn't support resuming".into()
+                                    },
+                                });
+                            }
+                            if acc.start != 0 {
+                                return Err(Error::new(
+                                    ErrorKind::Http,
+                                    "Server resumed at an unexpected offset",
+                                ));
+                            }
+                            offset = 0;
+                            to_writer.send(Msg::Reset).map_err(|_| writer_gone())?;
+                            if acc.total != *total
+                                && let Some(t) = acc.total
+                            {
+                                file.set_len(t).map_err(|e| {
+                                    Error::disk("Couldn't resize the partial file", e)
+                                })?;
+                            }
+                            *total = acc.total;
+                            progress
+                                .total
+                                .store(total.unwrap_or(crate::progress::UNKNOWN), Relaxed);
+                        }
+                        *ranges = acc.ranges;
+                        *validator = acc.validator;
+                        l
+                    }
+                    Err(Fail::RangeNotSatisfiable) => {
+                        return Err(Error::new(
+                            ErrorKind::Http,
+                            "The server rejected the byte range it previously accepted",
+                        ));
+                    }
+                    Err(f) => return Err(fail_to_error(f)),
+                }
+            }
+        };
+        progress.connections.store(1, Relaxed);
+        let before = offset;
+        let pumped = match pump(&mut l.c, &mut offset, to_writer, pool, progress, control) {
+            Ok(false) if total.is_some_and(|t| offset < t) && offset == before => {
+                Err(PumpError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "the server ended the response without sending data",
+                )))
+            }
+            r => r,
+        };
+        match pumped {
+            Ok(true) => {
+                return Err(stopped_error(
+                    control.stopped().unwrap_or(StopReason::Interrupt),
+                ));
+            }
+            Ok(false) => {
+                // Body ended. Done if size unknown, else loop (a server may send
+                // a shorter range than requested).
+                if total.is_none() {
+                    return Ok(());
+                }
+                if total.is_some_and(|t| offset < t) {
+                    *attempts = 0;
+                }
+            }
+            Err(PumpError::WriterGone) => return Err(writer_gone()),
+            Err(PumpError::Io(e)) => {
+                if let Some(r) = control.stopped() {
+                    return Err(stopped_error(r));
+                }
+                progress.connections.store(0, Relaxed);
+                if offset != offset_at_failure {
+                    *attempts = 0;
+                }
+                offset_at_failure = offset;
+                *attempts += 1;
+                let err = Error::io(
+                    ErrorKind::Network,
+                    format!(
+                        "Connection to {} broke after {}",
+                        job.url.host,
+                        human(offset)
+                    ),
+                    e,
+                );
+                if *attempts > job.spec.max_retries {
+                    return Err(Error {
+                        message: format!(
+                            "{} (gave up after {} attempts). Check your connection",
+                            err.message, attempts
+                        ),
+                        ..err
+                    });
+                }
+                job.backoff(*attempts, None, &err.to_string())
+                    .map_err(fail_to_error)?;
+            }
+        }
+    }
+}
+
+enum PumpError {
+    Io(io::Error),
+    WriterGone,
+}
+
+pub(crate) fn writer_gone() -> Error {
+    Error::new(ErrorKind::Disk, "Writer stopped")
+}
+
+/// Move body bytes into pooled buffers and hand them to the writer. Returns
+/// `Ok(true)` if stopped, `Ok(false)` at end of body.
+fn pump<S: io::Read + io::Write>(
+    conn: &mut Conn<S>,
+    offset: &mut u64,
+    to_writer: &Sender<Msg>,
+    pool: &BufferPool,
+    progress: &Progress,
+    control: &Control,
+) -> std::result::Result<bool, PumpError> {
+    loop {
+        let Some(mut buf) = pool.get(control) else {
+            return if control.stopped().is_some() {
+                Ok(true)
+            } else {
+                Err(PumpError::WriterGone)
+            };
+        };
+        let mut fill = 0;
+        let mut end = false;
+        let mut err = None;
+        while fill < buf.len() {
+            match conn.read_body(&mut buf[fill..]) {
+                Ok(0) => {
+                    end = true;
+                    break;
+                }
+                Ok(n) => {
+                    fill += n;
+                    progress.received.fetch_add(n as u64, Relaxed);
+                }
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
+        }
+        if fill > 0 {
+            to_writer
+                .send(Msg::Data {
+                    offset: *offset,
+                    len: fill,
+                    buf,
+                })
+                .map_err(|_| PumpError::WriterGone)?;
+            *offset += fill as u64;
+        } else {
+            pool.put(buf);
+        }
+        if let Some(e) = err {
+            return Err(PumpError::Io(e));
+        }
+        if end {
+            return Ok(false);
+        }
+        if control.stopped().is_some() {
+            return Ok(true);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn writer_loop(
+    file: &File,
+    rx: Receiver<Msg>,
+    to_verifier: Option<Sender<Msg>>,
+    pool: &BufferPool,
+    progress: &Progress,
+    state: &mut ResumeState,
+    spath: &Path,
+    interval: Duration,
+    written: &Mutex<RangeSet>,
+) -> io::Result<()> {
+    let mut last_ckpt = Instant::now();
+    for msg in rx {
+        match msg {
+            Msg::Data { offset, len, buf } => {
+                write_all_at(file, &buf[..len], offset)?;
+                written.lock().unwrap().insert(offset, offset + len as u64);
+                progress.written.fetch_add(len as u64, Relaxed);
+                match &to_verifier {
+                    Some(v) => {
+                        if v.send(Msg::Data { offset, len, buf }).is_err() {
+                            return Err(io::Error::other("verifier stopped"));
+                        }
+                    }
+                    None => pool.put(buf),
+                }
+                if last_ckpt.elapsed() >= interval {
+                    // Flush first, then record: the state never claims data that
+                    // isn't durable.
+                    file.sync_data()?;
+                    state.done = written.lock().unwrap().ranges().to_vec();
+                    state.save_atomic(spath)?;
+                    last_ckpt = Instant::now();
+                }
+            }
+            Msg::Reset => {
+                written.lock().unwrap().clear();
+                progress.written.store(0, Relaxed);
+                state.done.clear();
+                state.save_atomic(spath)?;
+                if let Some(v) = &to_verifier {
+                    let _ = v.send(Msg::Reset);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
+    while !buf.is_empty() {
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_write(file, buf, offset)?;
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::write_at(file, buf, offset)?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "write returned 0"));
+        }
+        buf = &buf[n..];
+        offset += n as u64;
+    }
+    Ok(())
+}
+
+fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+    while !buf.is_empty() {
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_read(file, buf, offset)?;
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::read_at(file, buf, offset)?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short read"));
+        }
+        buf = &mut buf[n..];
+        offset += n as u64;
+    }
+    Ok(())
+}
+
+/// Hash the file strictly in order. In-order data is hashed straight from the
+/// buffer it arrived in. Data that arrived out of order (parallel segments,
+/// resumed ranges) is re-read from the file once the contiguous on-disk prefix
+/// reaches it. That read usually comes from the OS cache, so verification needs
+/// no extra RAM however the segments arrive. Returns (digest, bytes hashed).
+fn verifier_loop(
+    algo: HashAlgo,
+    part: &Path,
+    rx: Receiver<Msg>,
+    pool: &BufferPool,
+    progress: &Progress,
+    written: &Mutex<RangeSet>,
+) -> io::Result<(Vec<u8>, u64)> {
+    let mut h = Hasher::new(algo);
+    let mut next = 0u64;
+    let mut file: Option<File> = None;
+    let mut rbuf: Vec<u8> = Vec::new();
+    let mut catch_up = |h: &mut Hasher, next: &mut u64| -> io::Result<()> {
+        let frontier = written.lock().unwrap().contiguous_end(*next);
+        while *next < frontier {
+            if file.is_none() {
+                file = Some(File::open(part)?);
+                rbuf = vec![0u8; 1 << 20];
+            }
+            let n = (rbuf.len() as u64).min(frontier - *next) as usize;
+            read_exact_at(file.as_ref().unwrap(), &mut rbuf[..n], *next)?;
+            h.update(&rbuf[..n]);
+            *next += n as u64;
+            progress.verified.store(*next, Relaxed);
+        }
+        Ok(())
+    };
+    catch_up(&mut h, &mut next)?;
+    for msg in rx {
+        match msg {
+            Msg::Data { offset, len, buf } => {
+                if offset == next {
+                    h.update(&buf[..len]);
+                    next += len as u64;
+                    progress.verified.store(next, Relaxed);
+                }
+                pool.put(buf);
+                catch_up(&mut h, &mut next)?;
+            }
+            Msg::Reset => {
+                h = Hasher::new(algo);
+                next = 0;
+                progress.verified.store(0, Relaxed);
+            }
+        }
+    }
+    catch_up(&mut h, &mut next)?;
+    Ok((h.finalize(), next))
+}
+
+/// Human-readable size: binary units, 1 decimal.
+pub fn human(n: u64) -> String {
+    const U: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut v = n as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < U.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{n} B")
+    } else {
+        format!("{v:.1} {}", U[i])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::tests::Mock;
+
+    #[test]
+    fn human_sizes() {
+        assert_eq!(human(0), "0 B");
+        assert_eq!(human(1023), "1023 B");
+        assert_eq!(human(1536), "1.5 KiB");
+        assert_eq!(human(3 << 30), "3.0 GiB");
+    }
+
+    #[test]
+    fn pump_moves_body_through_pool_in_order() {
+        let body: Vec<u8> = (0..20_000u32).map(|i| (i * 7) as u8).collect();
+        let mut raw =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+        raw.extend_from_slice(&body);
+        let mut c = Conn::new(Mock::new(&raw, 1000));
+        c.read_response(false).unwrap();
+        let pool = BufferPool::new(4096, 4);
+        let (tx, rx) = bounded(4);
+        let progress = Progress::default();
+        let control = Control::new();
+        let mut offset = 0;
+        let collector = std::thread::spawn({
+            let pool = pool.clone();
+            move || {
+                let mut out = vec![];
+                for m in rx {
+                    if let Msg::Data { offset, len, buf } = m {
+                        assert_eq!(offset as usize, out.len());
+                        out.extend_from_slice(&buf[..len]);
+                        pool.put(buf);
+                    }
+                }
+                out
+            }
+        });
+        let stopped = pump(&mut c, &mut offset, &tx, &pool, &progress, &control)
+            .ok()
+            .unwrap();
+        drop(tx);
+        assert!(!stopped);
+        assert_eq!(collector.join().unwrap(), body);
+        assert_eq!(progress.received.load(Relaxed), 20_000);
+        assert!(pool.allocated() <= 4);
+    }
+
+    #[test]
+    fn verifier_handles_out_of_order_data() {
+        // Write a file in shuffled 4 KiB blocks; the verifier must still hash
+        // it in order and match a straight hash.
+        let dir = std::env::temp_dir().join(format!("rivet-verify-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("f.bin");
+        let data: Vec<u8> = (0..64 * 4096u32).map(|i| (i % 251) as u8).collect();
+        let f = File::create(&path).unwrap();
+        f.set_len(data.len() as u64).unwrap();
+        let pool = BufferPool::new(4096, 64);
+        let control = Control::new();
+        let progress = Progress::default();
+        let written = Mutex::new(RangeSet::new());
+        let (tx, rx) = bounded(64);
+        let mut order: Vec<usize> = (0..64).collect();
+        order.reverse();
+        order.swap(3, 40);
+        for &i in &order {
+            let off = (i * 4096) as u64;
+            write_all_at(&f, &data[i * 4096..(i + 1) * 4096], off).unwrap();
+            written.lock().unwrap().insert(off, off + 4096);
+            let mut b = pool.get(&control).unwrap();
+            b[..4096].copy_from_slice(&data[i * 4096..(i + 1) * 4096]);
+            tx.send(Msg::Data {
+                offset: off,
+                len: 4096,
+                buf: b,
+            })
+            .unwrap();
+        }
+        drop(tx);
+        let (d, n) =
+            verifier_loop(HashAlgo::Sha256, &path, rx, &pool, &progress, &written).unwrap();
+        let mut h = Hasher::new(HashAlgo::Sha256);
+        h.update(&data);
+        assert_eq!(n, data.len() as u64);
+        assert_eq!(d, h.finalize());
+        drop(f);
+        let _ = fs::remove_dir_all(dir);
+    }
+}

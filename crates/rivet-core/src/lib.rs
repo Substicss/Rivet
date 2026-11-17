@@ -1,0 +1,19 @@
+//! Rivet engine. No UI code: the CLI and GUI both drive it through
+//! [`download::download`] / [`download::plan`] plus the shared [`progress`] model.
+
+pub mod control;
+pub mod download;
+pub mod error;
+pub mod hash;
+pub mod http;
+pub mod names;
+pub mod pool;
+pub mod progress;
+pub mod rangeset;
+mod segmented;
+pub mod state;
+pub mod url;
+
+pub use control::Control;
+pub use error::{Error, ErrorKind, Result};
+pub use rivet_platform::net::NetOptions;
