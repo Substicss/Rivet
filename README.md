@@ -7,17 +7,17 @@ with no temporary archive. It resumes after crashes and reboots and verifies
 everything as it goes. There is no browser engine and no runtime, just two
 small static executables.
 
-> **Status: milestone (d) of 8.** HTTP(S) downloads with resume, parallel
+> **Status: milestone (e) of 8.** HTTP(S) downloads with resume, parallel
 > segments and mirrors; streaming extraction of zip, tar, tar.gz/xz/zst,
-> .gz/.xz/.zst and 7z; routing rules and a component picker. Resource
-> limits, torrents and the GUI follow in later milestones (see
+> .gz/.xz/.zst and 7z; routing rules and a component picker; resource
+> limits and profiles. Torrents and the GUI follow in later milestones (see
 > [DESIGN.md](DESIGN.md)).
 
 ## Executables
 
 | file | what | size (lite, release) |
 |---|---|---|
-| `rivet-cli.exe` | console / silent / scripted use | about 1.5 MiB |
+| `rivet-cli.exe` | console / silent / scripted use | about 1.6 MiB |
 | `rivet.exe` | GUI (placeholder until milestone (g)) | about 0.2 MiB |
 
 Both are statically linked against the C runtime and depend only on Windows
@@ -51,6 +51,10 @@ rivet-cli https://example.com/game.zip --dest C:\Games\Game --route "assets/** -
 
 ```bash
 rivet-cli https://example.com/sdk.zip --dest C:\SDK --include "bin/**;include/**" --exclude "*.pdb"
+```
+
+```bash
+rivet-cli https://example.com/game.tar.zst --dest D:\Games\Game --profile background --limit-down 10M
 ```
 
 ```bash
@@ -100,6 +104,37 @@ rivet-cli https://example.com/big.iso --dest D:\Downloads --dry-run
   every format and for remote zips; for other remote formats the layout
   appears once the download starts. The same per-drive check runs before
   any file is written.
+* **Resource limits.** Every limit is optional and can be changed while a
+  job runs. Typing a command such as `down 5M`, `disk 20M`, `cpu 30`,
+  `ram 32M`, `connections 4` or `off` and pressing Enter takes effect within
+  about a second.
+  - **Network:** `--limit-down` (total) and `--limit-conn` (per connection).
+    Token buckets shared by every connection; reads are paced in ~50 ms steps
+    so the cap is smooth.
+  - **Disk:** `--limit-disk` caps writes (downloads and extraction).
+    `--io-low` gives every written file low I/O priority.
+  - **CPU:** `--cpu` is a hard cap as a percentage of the whole machine,
+    enforced by a Windows Job Object. Rivet also lowers its own thread count
+    to fit the cap instead of relying on the OS alone. `--threads` caps worker
+    threads directly. `--cores 8-15`, `--cores !0-1` (all but) picks CPUs
+    through CPU Sets. `--eco` turns on EcoQoS.
+  - **RAM:** `--ram` caps the I/O buffer memory. The pipeline adapts (smaller
+    buffers, a smaller read-ahead window, fewer connections) instead of
+    failing, including when the cap is lowered mid-job.
+  - **Priority:** `--priority idle|low|normal|high`, and `--background` for
+    Windows background mode (lower CPU, I/O and memory priority together).
+  - **Profiles:**
+    - `max`: no caps, all cores, high priority.
+    - `balanced` (the default): about 75% of cores, normal priority, a 64 MiB
+      buffer budget.
+    - `quiet`: capped network, disk and CPU; below-normal priority; EcoQoS.
+    - `background`: minimal footprint, for running while gaming or working.
+
+    Any flag overrides the profile.
+  - The progress line shows the app's own RAM and what is currently holding
+    the job back (`[limited by download cap]`, `disk cap`, `CPU cap` or
+    `extraction speed`). Limits only slow a job down; they never change what
+    is written.
 * **Resuming an extraction.** Ctrl+C keeps the files finished so far. The
   next run skips them, as long as the archive on the server is unchanged
   (same size and ETag). The archive itself is downloaded again unless
@@ -168,7 +203,7 @@ sizes, and fails if either is over 3 MiB.
 cargo test --workspace
 ```
 
-This runs 150 tests, most against a local HTTP server that can drop
+This runs 174 tests, most against a local HTTP server that can drop
 connections, stall, throttle each connection, limit concurrent connections,
 redirect, return error statuses, and swap the file mid-download. Areas covered:
 
@@ -192,6 +227,11 @@ redirect, return error statuses, and swap the file mid-download. Areas covered:
   (local, streamed tar.gz, and remote zips where excluded entries are never
   fetched), two entries routed onto one path, rollback across every target
   folder, per-drive space checks, and the layout preview
+* resource limits: download, per-connection and disk caps held within 10%,
+  a cap raised mid-job taking effect within a second, RAM caps bounding
+  buffers (also lowered mid-stream with 6 connections, without deadlock),
+  live connection caps, and, in separate processes, the Job Object CPU cap
+  and core selection
 * a CLI test that force-kills `rivet-cli.exe` mid-download and checks the
   resume
 

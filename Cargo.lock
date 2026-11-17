@@ -381,6 +381,7 @@ name = "rivet-cli"
 version = "0.1.0"
 dependencies = [
  "lexopt",
+ "liblzma",
  "rivet-core",
  "rivet-platform",
  "rivet-testserver",

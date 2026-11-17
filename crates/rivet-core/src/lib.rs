@@ -7,6 +7,7 @@ pub mod error;
 pub mod extract;
 pub mod hash;
 pub mod http;
+pub mod limits;
 pub mod names;
 pub mod pool;
 pub mod progress;

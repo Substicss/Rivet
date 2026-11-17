@@ -5,7 +5,7 @@
 //! Alignment makes every buffer usable for unbuffered (`NO_BUFFERING`) writes.
 
 use crate::control::Control;
-use crossbeam_channel::{Receiver, Sender, bounded};
+use crossbeam_channel::{Receiver, Sender, unbounded};
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -69,10 +69,18 @@ struct Inner {
     tx: Sender<AlignedBuf>,
     rx: Receiver<AlignedBuf>,
     buf_size: usize,
-    count: usize,
+    /// Most buffers that may exist (the RAM cap); adjustable live.
+    limit: AtomicUsize,
+    /// The count asked for at creation; a RAM budget only ever lowers it.
+    preferred: usize,
     allocated: AtomicUsize,
+    peak: AtomicUsize,
     closed: std::sync::atomic::AtomicBool,
 }
+
+/// Extra buffers `get_urgent` may create beyond the limit (so the stream
+/// position everyone waits for can always advance after the cap shrinks).
+const URGENT_EXTRA: usize = 4;
 
 #[derive(Clone)]
 pub struct BufferPool(Arc<Inner>);
@@ -81,14 +89,15 @@ impl BufferPool {
     /// `buf_size` is rounded up to a multiple of 4096; `count` is at least 2.
     pub fn new(buf_size: usize, count: usize) -> Self {
         let buf_size = buf_size.div_ceil(ALIGN).max(1) * ALIGN;
-        let count = count.max(2);
-        let (tx, rx) = bounded(count);
+        let (tx, rx) = unbounded();
         Self(Arc::new(Inner {
             tx,
             rx,
             buf_size,
-            count,
+            limit: AtomicUsize::new(count.max(2)),
+            preferred: count.max(2),
             allocated: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
             closed: Default::default(),
         }))
     }
@@ -107,39 +116,88 @@ impl BufferPool {
         self.0.buf_size
     }
 
-    /// Upper bound on memory this pool will ever hold.
+    /// Change the number of buffers allowed. Shrinking frees buffers as they
+    /// come back; nothing in flight is touched.
+    pub fn set_limit(&self, count: usize) {
+        self.0.limit.store(count.max(2), Ordering::SeqCst);
+        // Free idle buffers above the new limit right away.
+        while self.0.allocated.load(Ordering::SeqCst) > self.0.limit.load(Ordering::SeqCst) {
+            match self.0.rx.try_recv() {
+                Ok(b) => {
+                    drop(b);
+                    self.0.allocated.fetch_sub(1, Ordering::SeqCst);
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// Fit the pool to a RAM budget: at most the preferred count, at least `min`.
+    pub fn fit_ram(&self, budget: u64, min: usize) {
+        let by_ram = (budget / self.0.buf_size as u64) as usize;
+        self.set_limit(by_ram.min(self.0.preferred).max(min));
+    }
+
+    pub fn limit(&self) -> usize {
+        self.0.limit.load(Ordering::Relaxed)
+    }
+
+    /// Upper bound on memory this pool will hold at the current limit.
     pub fn budget(&self) -> usize {
-        self.0.buf_size * self.0.count
+        self.0.buf_size * self.limit()
     }
 
     pub fn allocated(&self) -> usize {
         self.0.allocated.load(Ordering::Relaxed)
     }
 
-    /// Get a buffer, blocking while all are in flight. Returns `None` if the job
-    /// is stopped while waiting.
-    pub fn get(&self, control: &Control) -> Option<AlignedBuf> {
-        if self.0.closed.load(Ordering::Relaxed) {
-            return None;
-        }
-        if let Ok(b) = self.0.rx.try_recv() {
-            return Some(b);
-        }
-        let n = self.0.allocated.load(Ordering::Relaxed);
-        if n < self.0.count
-            && self
+    /// Most bytes ever held at once.
+    pub fn peak_bytes(&self) -> u64 {
+        (self.0.peak.load(Ordering::Relaxed) * self.0.buf_size) as u64
+    }
+
+    fn try_alloc(&self, max: usize) -> Option<AlignedBuf> {
+        loop {
+            let n = self.0.allocated.load(Ordering::Relaxed);
+            if n >= max {
+                return None;
+            }
+            if self
                 .0
                 .allocated
                 .compare_exchange(n, n + 1, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
-        {
-            return Some(AlignedBuf::new(self.0.buf_size));
+            {
+                self.0.peak.fetch_max(n + 1, Ordering::Relaxed);
+                return Some(AlignedBuf::new(self.0.buf_size));
+            }
         }
+    }
+
+    /// Get a buffer, blocking while all are in flight. Returns `None` if the job
+    /// is stopped (or the pool closed) while waiting.
+    pub fn get(&self, control: &Control) -> Option<AlignedBuf> {
+        self.get_with(control, 0)
+    }
+
+    /// Like `get`, but may exceed the limit by a few buffers. For whoever
+    /// holds the byte the rest of the pipeline is waiting for.
+    pub fn get_urgent(&self, control: &Control) -> Option<AlignedBuf> {
+        self.get_with(control, URGENT_EXTRA)
+    }
+
+    fn get_with(&self, control: &Control, extra: usize) -> Option<AlignedBuf> {
         loop {
             if control.stopped().is_some() || self.0.closed.load(Ordering::Relaxed) {
                 return None;
             }
-            match self.0.rx.recv_timeout(Duration::from_millis(100)) {
+            if let Ok(b) = self.0.rx.try_recv() {
+                return Some(b);
+            }
+            if let Some(b) = self.try_alloc(self.limit() + extra) {
+                return Some(b);
+            }
+            match self.0.rx.recv_timeout(Duration::from_millis(20)) {
                 Ok(b) => return Some(b),
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
                 Err(_) => return None,
@@ -149,11 +207,14 @@ impl BufferPool {
 
     pub fn put(&self, b: AlignedBuf) {
         debug_assert_eq!(b.len(), self.0.buf_size);
-        // Capacity == count, so this never blocks.
-        let _ = self.0.tx.try_send(b);
+        if self.0.allocated.load(Ordering::SeqCst) > self.limit() {
+            drop(b); // over the (lowered) limit: give the memory back
+            self.0.allocated.fetch_sub(1, Ordering::SeqCst);
+        } else {
+            let _ = self.0.tx.send(b);
+        }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,6 +234,28 @@ mod tests {
         p.put(a);
         p.put(b);
         assert_eq!(p.allocated(), 2);
+    }
+
+    #[test]
+    fn limit_can_shrink_and_grow_live() {
+        let p = BufferPool::new(4096, 8);
+        let c = Control::new();
+        let held: Vec<_> = (0..8).map(|_| p.get(&c).unwrap()).collect();
+        assert_eq!(p.allocated(), 8);
+        p.set_limit(3);
+        for b in held {
+            p.put(b); // freed down to the new limit
+        }
+        assert_eq!(p.allocated(), 3);
+        let a: Vec<_> = (0..3).map(|_| p.get(&c).unwrap()).collect();
+        // At the limit: a normal get would wait, an urgent one may go over.
+        let u = p.get_urgent(&c).unwrap();
+        assert_eq!(p.allocated(), 4);
+        p.set_limit(10);
+        let more: Vec<_> = (0..6).map(|_| p.get(&c).unwrap()).collect();
+        assert_eq!(p.allocated(), 10);
+        assert_eq!(p.peak_bytes(), 10 * 4096);
+        drop((a, u, more));
     }
 
     #[test]

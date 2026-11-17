@@ -208,8 +208,11 @@ struct Ctx<'j, 'a> {
     /// No new connections before this time (after a 429/503).
     cooldown_until_ms: AtomicU64,
     /// Streaming extraction: connections stay within this many bytes ahead
-    /// of what the extractor has consumed (`Progress::consumed`).
-    window: Option<u64>,
+    /// of what the extractor has consumed (`Progress::consumed`). 0 = off.
+    /// Adjusted live when the RAM limit changes.
+    window: AtomicU64,
+    /// Connection ceiling when no live limit is set.
+    max_conns: usize,
 }
 
 enum End {
@@ -230,9 +233,21 @@ impl<'a> Ctx<'_, 'a> {
 
     /// Highest offset (exclusive) connections may download right now.
     fn limit(&self) -> u64 {
-        match self.window {
-            Some(w) => self.job.progress.consumed.load(Relaxed).saturating_add(w),
-            None => u64::MAX,
+        match self.window.load(Relaxed) {
+            0 => u64::MAX,
+            w => self.job.progress.consumed.load(Relaxed).saturating_add(w),
+        }
+    }
+
+    fn streaming(&self) -> bool {
+        self.window.load(Relaxed) != 0
+    }
+
+    /// Connection ceiling: the live limit if set, else the job's.
+    fn ceiling(&self) -> usize {
+        match self.job.spec.limits.max_connections.load(Relaxed) {
+            0 => self.max_conns,
+            n => (n as usize).clamp(1, self.slots.len()),
         }
     }
 
@@ -429,6 +444,7 @@ impl<'a> Ctx<'_, 'a> {
         let control = self.job.control;
         let mut keep: Option<(Link<'a>, usize)> = None;
         let mut my_fails = 0u32;
+        let per_conn = crate::limits::Bucket::new(0);
         loop {
             if control.stopped().is_some() || self.sched.lock().unwrap().halt {
                 break;
@@ -480,7 +496,7 @@ impl<'a> Ctx<'_, 'a> {
             };
             slot.sock.store(link.guard.id, SeqCst);
             m.conns.fetch_add(1, Relaxed);
-            let r = self.stream(wid, seg, mi, &mut link, &mut pos, &mut my_fails);
+            let r = self.stream(wid, seg, mi, &mut link, &mut pos, &mut my_fails, &per_conn);
             m.conns.fetch_sub(1, Relaxed);
             slot.sock.store(NO_SOCK, SeqCst);
             slot.seg.store(NONE, SeqCst);
@@ -521,6 +537,7 @@ impl<'a> Ctx<'_, 'a> {
         slot.active.store(false, SeqCst);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stream(
         &self,
         wid: usize,
@@ -529,7 +546,9 @@ impl<'a> Ctx<'_, 'a> {
         link: &mut Link<'a>,
         pos: &mut u64,
         my_fails: &mut u32,
+        per_conn: &crate::limits::Bucket,
     ) -> End {
+        let limits = &self.job.spec.limits;
         let m = &self.mirrors[mi];
         let slot = &self.slots[wid];
         let control = self.job.control;
@@ -567,8 +586,19 @@ impl<'a> Ctx<'_, 'a> {
                 }
                 slot.last_read_ms.store(self.now_ms(), Relaxed); // paused, not stalled
                 std::thread::sleep(Duration::from_millis(2));
+                limits.window_wait_ns.fetch_add(2_000_000, Relaxed);
             };
-            let Some(mut buf) = self.pool.get(control) else {
+            per_conn.set_rate(limits.per_connection_bps.load(Relaxed));
+            // The connection holding the next byte the extractor needs may
+            // go over a (just lowered) RAM limit, so it can never be starved.
+            let near_front = self.streaming()
+                && *pos < progress.consumed.load(Relaxed) + 2 * self.pool.buf_size() as u64;
+            let got = if near_front {
+                self.pool.get_urgent(control)
+            } else {
+                self.pool.get(control)
+            };
+            let Some(mut buf) = got else {
                 return if control.stopped().is_some() {
                     End::Stopped
                 } else {
@@ -578,7 +608,12 @@ impl<'a> Ctx<'_, 'a> {
             let want = (buf.len() as u64).min(end - *pos).min(lim - *pos) as usize;
             let (mut fill, mut eof, mut err) = (0, false, None);
             while fill < want {
-                match link.c.read_body(&mut buf[fill..want]) {
+                let step = limits
+                    .download
+                    .chunk()
+                    .min(per_conn.chunk())
+                    .min(want - fill);
+                match link.c.read_body(&mut buf[fill..fill + step]) {
                     Ok(0) => {
                         eof = true;
                         break;
@@ -587,6 +622,9 @@ impl<'a> Ctx<'_, 'a> {
                         fill += n;
                         progress.received.fetch_add(n as u64, Relaxed);
                         slot.last_read_ms.store(self.now_ms(), Relaxed);
+                        limits.download.take(n as u64, control);
+                        per_conn.take(n as u64, control);
+                        slot.last_read_ms.store(self.now_ms(), Relaxed); // throttled, not stalled
                     }
                     Err(e) => {
                         err = Some(e);
@@ -667,6 +705,8 @@ pub(crate) fn run<'a>(
     done: &RangeSet,
     max_conns: usize,
     window: Option<u64>,
+    min_split: u64,
+    ram_plan: &dyn Fn(u64) -> (usize, u64),
 ) -> (Result<()>, u32) {
     let spec = job.spec;
     let control = job.control;
@@ -714,14 +754,22 @@ pub(crate) fn run<'a>(
             segs,
             ..Default::default()
         }),
-        slots: (0..max_conns).map(|_| Slot::default()).collect(),
+        slots: (0..crate::download::MAX_CONNECTIONS as usize)
+            .map(|_| Slot::default())
+            .collect(),
         total,
-        min_split: spec.min_split.max(SPLIT_ALIGN),
+        min_split: min_split.max(SPLIT_ALIGN),
         t0: Instant::now(),
         target: AtomicUsize::new((spec.initial_connections as usize).clamp(1, max_conns)),
         cooldown_until_ms: AtomicU64::new(0),
-        window,
+        window: AtomicU64::new(window.unwrap_or(0)),
+        max_conns,
     };
+    let mut ram_seen = spec.limits.ram_bytes.load(Relaxed);
+    let mut ceiling_seen = ctx.ceiling();
+    // Start within the live connection cap too.
+    ctx.target
+        .store(ctx.target.load(SeqCst).min(ceiling_seen), SeqCst);
     let stall_ms = spec.stall_timeout.as_millis() as u64;
     let mut peak = 1u32;
 
@@ -737,7 +785,7 @@ pub(crate) fn run<'a>(
         };
         spawn(0, first.map(|l| (l, 0)));
 
-        let mut ramp = ctx.target.load(SeqCst) < max_conns;
+        let mut ramp = ctx.target.load(SeqCst) < ctx.ceiling();
         let mut limit_reported = false;
         let mut rate_before = 0.0f64;
         let mut last_change = Instant::now();
@@ -805,6 +853,28 @@ pub(crate) fn run<'a>(
                     }
                 }
 
+                // Live limits: RAM budget (buffers, read-ahead window) and
+                // the connection ceiling.
+                let ram = spec.limits.ram_bytes.load(Relaxed);
+                if ram != ram_seen {
+                    ram_seen = ram;
+                    let (buffers, w) = ram_plan(spec.limits.ram(crate::download::DEFAULT_RAM));
+                    pool.set_limit(buffers);
+                    if ctx.streaming() {
+                        ctx.window.store(w, SeqCst);
+                    }
+                }
+                let ceiling = ctx.ceiling();
+                if ceiling != ceiling_seen {
+                    if ceiling > ceiling_seen {
+                        ramp = true; // allowed more: try adding again
+                    }
+                    ceiling_seen = ceiling;
+                }
+                if ctx.target.load(SeqCst) > ceiling {
+                    ctx.target.store(ceiling, SeqCst);
+                }
+
                 // Adaptive connection count.
                 let target = ctx.target.load(SeqCst);
                 let limited = std::mem::take(&mut ctx.sched.lock().unwrap().limit_hit);
@@ -822,9 +892,9 @@ pub(crate) fn run<'a>(
                     if rate_before == 0.0 || ema >= rate_before * RAMP_GAIN {
                         // Faster than before (or first measurement): try one more.
                         rate_before = ema;
-                        ctx.target.store(target + 1, SeqCst);
+                        ctx.target.store((target + 1).min(ceiling), SeqCst);
                         last_change = Instant::now();
-                        ramp = target + 1 < max_conns;
+                        ramp = target + 1 < ceiling;
                     } else if ema < rate_before * RAMP_LOSS && target > 1 {
                         // The last connection made things slower: undo it.
                         ctx.target.store(target - 1, SeqCst);

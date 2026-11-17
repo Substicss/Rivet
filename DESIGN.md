@@ -531,6 +531,70 @@ Known limits and trade-offs:
 * The checkbox tree UI is milestone (g); the CLI uses `--include` /
   `--exclude`.
 
+## 5e. Milestone (e): resource limits and profiles (built)
+
+* **`Limits`** (`rivet-core/src/limits.rs`): one shared object of atomics
+  per job (`Arc`), changeable live through `Limits::set`. `LimitSettings` is
+  the plain form used by profiles, the CLI and later presets and the GUI.
+* **Token buckets** for download, upload (torrents, (f)) and disk writes.
+  With a cap of 0, `take` is one relaxed load and a branch (measured at
+  0.2 ns). Capped: debt-based, so takers sleep in ≤25 ms slices and re-read
+  the rate each slice. A changed cap applies within one slice, a lifted cap
+  releases waiters at once, and a stop wakes them. Reads are paced to about
+  50 ms of the cap. Per-connection caps are a bucket per connection, synced
+  from the shared setting.
+* **Wiring:**
+  - every network read (single stream and segments): download bucket +
+    per-connection bucket;
+  - part-file writer and extraction writers: disk bucket, low I/O priority
+    per handle (`FileIoPriorityHintInfo`);
+  - segmented engine: live connection ceiling (the starting count is clamped
+    too) and live RAM retargeting;
+  - decoders and output writers: thread budget.
+* **RAM:**
+  - The buffer pool has a live limit. Lowering it frees buffers as they
+    return, and a RAM budget only ever lowers the preferred count.
+  - Streaming derives buffer size, count, window, connections and minimum
+    split from the budget (`stream_plan`), keeping the no-deadlock invariant.
+  - When the cap is lowered mid-stream, the connection holding the next
+    needed byte may take a few "urgent" buffers over the limit, so it can
+    never be starved.
+  - Peak buffer bytes are reported. The OS file cache isn't capped and isn't
+    claimed to be.
+* **CPU:**
+  - `--cpu` uses a Job Object hard cap (`JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP`).
+  - The thread budget is also cut to what the cap can keep busy
+    (`ceil(cap% × CPUs)`), and to the number of selected cores. A hard cap
+    alone let 16 decoder threads overshoot within each scheduling interval
+    (11.6% measured for a 10% cap); with the app backing off, it measured
+    10.2–10.3%.
+  - Core selection uses CPU Sets (`SetProcessDefaultCpuSets`). EcoQoS uses
+    `ProcessPowerThrottling`. Priority uses `SetPriorityClass`; background
+    mode uses `PROCESS_MODE_BACKGROUND_BEGIN/END`, ordered after the priority
+    class.
+* **Profiles:** max-speed, balanced (the default), quiet and background,
+  with explicit flags layered on top. `custom` = a profile plus overrides;
+  saving named profiles is part of presets in (h).
+* **Reporting:** the progress line shows the app's private bytes and a
+  "limited by" hint from bucket wait time, the CPU-use-vs-cap ratio and time
+  paused at the streaming window.
+* **Testing:** OS-level controls can't be applied inside the shared test
+  process (a Job Object can't be left once joined), so CPU-cap and
+  core-selection tests drive `rivet-cli.exe` and read its `--stats`.
+
+Known limits and trade-offs:
+* Live changes from the CLI are typed console commands; the GUI ((g)) gets
+  sliders.
+* Auto-throttling (fullscreen, battery, metered network, busy system),
+  schedules and the adaptive "stay under X% system CPU" mode are milestone
+  (h), as the spec orders them.
+* "Max concurrent writers / I/O queue depth" maps to the thread budget for
+  output writers. The unbuffered (`NO_BUFFERING`) big-file writer, which
+  avoids pushing other programs' data out of the OS cache, isn't built yet;
+  it comes with `SetFileValidData` in (h).
+* The upload cap is wired as a bucket but has nothing to throttle until
+  torrents ((f)).
+
 ## 6. Build environment
 * Rust stable, `x86_64-pc-windows-msvc` target, with Visual Studio 2022 Build
   Tools (C++ x64 workload) for the linker and the C parts of the hash crates.

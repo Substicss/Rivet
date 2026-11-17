@@ -19,6 +19,7 @@ use crate::control::{Control, SockGuard, StopReason};
 use crate::error::{Error, ErrorKind, Result};
 use crate::hash::{Expected, HashAlgo, Hasher, to_hex};
 use crate::http::{BodyKind, Conn, Response, parse_content_range};
+use crate::limits::Limits;
 use crate::names::{content_disposition_filename, sanitize_file_name};
 use crate::pool::{AlignedBuf, BufferPool};
 use crate::progress::{Event, Progress, Stage};
@@ -31,9 +32,9 @@ use sha2::Digest;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const STATE_DIR: &str = ".rivet";
@@ -94,7 +95,12 @@ pub struct DownloadSpec {
     pub select: crate::route::Selection,
     /// Junctions in `dest_dir` for whole-folder rules.
     pub link: bool,
+    /// Live resource limits (shared: change them while the job runs).
+    pub limits: Arc<Limits>,
 }
+
+/// RAM budget for I/O buffers when no limit is set.
+pub const DEFAULT_RAM: u64 = 64 << 20;
 
 impl DownloadSpec {
     pub fn new(url: impl Into<String>, dest_dir: impl Into<PathBuf>) -> Self {
@@ -123,8 +129,68 @@ impl DownloadSpec {
             rules: Vec::new(),
             select: Default::default(),
             link: false,
+            limits: Arc::new(Limits::default()),
         }
     }
+}
+
+/// Buffer pool shape for the streaming (extract-while-downloading) path,
+/// derived from the RAM budget: buffer size, buffer count, read-ahead
+/// window, connections and minimum split. Keeps the invariant that the
+/// connection holding the next needed byte can always get a buffer.
+pub(crate) struct StreamPlan {
+    pub bs: usize,
+    pub buffers: usize,
+    pub window: u64,
+    pub conns: usize,
+    pub min_split: u64,
+}
+
+pub(crate) fn stream_plan(
+    budget: u64,
+    max_conns: usize,
+    window_pref: u64,
+    min_split: u64,
+) -> StreamPlan {
+    let bs = ((budget / 32) as usize).clamp(64 * 1024, 256 * 1024) / 4096 * 4096;
+    let count = ((budget / bs as u64) as usize).max(12);
+    let mut conns = max_conns.max(1);
+    while conns > 1 && count < 2 * conns + 8 {
+        conns -= 1;
+    }
+    let avail = (count - 2 * conns - 4).max(4) as u64 * bs as u64;
+    let fit = |ms: u64| (avail * ms / (ms + bs as u64)).min(window_pref);
+    let mut ms = min_split.max(64 * 1024);
+    let mut window = fit(ms);
+    if window < 4 * ms {
+        ms = (window / 4).max(64 * 1024) / 65536 * 65536;
+        window = fit(ms.max(65536)).max(2 * bs as u64);
+    }
+    StreamPlan {
+        bs,
+        buffers: count,
+        window,
+        conns,
+        min_split: ms.max(65536),
+    }
+}
+
+/// Buffer size and count for the part-file path within `budget`.
+pub(crate) fn file_plan(
+    budget: u64,
+    pref_bs: usize,
+    pref_count: usize,
+    min_count: usize,
+) -> (usize, usize) {
+    let bs = pref_bs
+        .min((budget / min_count.max(1) as u64) as usize)
+        .max(64 * 1024)
+        / 4096
+        * 4096;
+    let count = pref_count
+        .max(min_count)
+        .min(((budget / bs as u64) as usize).max(min_count));
+    (bs, count)
 }
 
 /// Archives that need random access (index at the end) can't be extracted
@@ -148,6 +214,8 @@ pub struct Outcome {
     pub peak_connections: u32,
     /// Extraction result, when extracting.
     pub extracted: Option<crate::extract::ExtractReport>,
+    /// Most RAM the I/O buffers held at once.
+    pub peak_buffer_bytes: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -734,6 +802,9 @@ pub fn download(
     control: &Control,
     events: &(dyn Fn(Event) + Sync),
 ) -> Result<Outcome> {
+    for w in spec.limits.apply_os() {
+        events(Event::Info(w));
+    }
     let mut restarted = false;
     loop {
         match download_once(spec, progress, control, events) {
@@ -970,6 +1041,7 @@ fn finish<'a>(
                     skipped: true,
                     peak_connections: 0,
                     extracted: None,
+                    peak_buffer_bytes: 0,
                 });
             }
             Overwrite::Replace => {}
@@ -1027,12 +1099,17 @@ fn finish<'a>(
         && acc.ranges
         && max_conns > 1
         && acc.total.is_some_and(|t| t >= 2 * spec.min_split);
-    let buffers = if segmented {
-        spec.buffers.max(2 * max_conns + 4)
-    } else {
-        spec.buffers
-    };
-    let pool = BufferPool::new(spec.buffer_size, buffers);
+    let min_bufs = if segmented { 2 * max_conns + 4 } else { 4 };
+    let (bs, buffers) = file_plan(
+        spec.limits.ram(DEFAULT_RAM),
+        spec.buffer_size,
+        spec.buffers,
+        min_bufs,
+    );
+    let pool = BufferPool::new(bs, buffers);
+    if spec.limits.io_low.load(Relaxed) {
+        let _ = rivet_platform::limits::set_file_io_low(&file, true);
+    }
     let (to_writer, writer_rx) = bounded::<Msg>(buffers);
     let (to_verifier, verifier_rx) = match &spec.expected {
         Some(_) => {
@@ -1104,6 +1181,8 @@ fn finish<'a>(
                         spath,
                         spec.checkpoint_interval,
                         written,
+                        &spec.limits,
+                        control,
                     );
                     if r.is_err() {
                         pool.close(); // unblock producers waiting for buffers
@@ -1127,6 +1206,10 @@ fn finish<'a>(
 
         progress.set_stage(Stage::Downloading);
         let net_result = if segmented {
+            let ram_plan = |budget: u64| {
+                let by_ram = (budget / bs as u64) as usize;
+                (by_ram.min(buffers).max(min_bufs), 0)
+            };
             let r = crate::segmented::run(
                 &job,
                 link,
@@ -1137,6 +1220,8 @@ fn finish<'a>(
                 &done,
                 max_conns,
                 None,
+                spec.min_split,
+                &ram_plan,
             );
             peak = r.1;
             r.0
@@ -1325,6 +1410,7 @@ fn finish<'a>(
         skipped: false,
         peak_connections: peak,
         extracted,
+        peak_buffer_bytes: pool.peak_bytes(),
     })
 }
 
@@ -1433,6 +1519,7 @@ fn extract_opts(spec: &DownloadSpec, tag: &str) -> crate::extract::ExtractOption
         rules: spec.rules.clone(),
         select: spec.select.clone(),
         link: spec.link,
+        limits: spec.limits.clone(),
     }
 }
 
@@ -1563,14 +1650,17 @@ fn download_streaming(job: Job<'_>, created_dest: bool, started: Instant) -> Res
     }
     let cd = index.map(|(cd, _)| cd);
     let first_needed = total.and_then(|t| skip_ranges.gaps(t).first().map(|g| g.0));
-    let window = spec.stream_window.max(4 * spec.min_split);
-    let bs = 256 * 1024usize;
-    let buffers = (window / bs as u64) as usize
-        + (window / spec.min_split.max(1)) as usize
-        + 2 * max_conns
-        + 4;
-    let pool = BufferPool::new(bs, buffers);
-    let (tx, rx) = bounded::<Msg>(buffers);
+    let plan = stream_plan(
+        spec.limits.ram(DEFAULT_RAM),
+        max_conns,
+        spec.stream_window,
+        spec.min_split,
+    );
+    let max_conns = plan.conns;
+    let window = plan.window;
+    let pool = BufferPool::new(plan.bs, plan.buffers);
+    // Room for every buffer the pool may hand out, even after a RAM raise.
+    let (tx, rx) = bounded::<Msg>(4096);
     let digest_cell: Mutex<Option<Vec<u8>>> = Mutex::new(None);
     let opts = extract_opts(spec, &tag);
     let verify = || -> Result<()> {
@@ -1623,6 +1713,15 @@ fn download_streaming(job: Job<'_>, created_dest: bool, started: Instant) -> Res
         } else if segmented {
             // The first response starts at 0; use it only if byte 0 is needed.
             let first = link.filter(|_| first_needed == Some(0));
+            let (pbs, ms) = (plan.bs as u64, plan.min_split);
+            let ram_plan = |budget: u64| {
+                let count = ((budget / pbs) as usize).max(12);
+                let avail = count.saturating_sub(2 * max_conns + 4).max(4) as u64 * pbs;
+                let w = (avail * ms / (ms + pbs))
+                    .min(spec.stream_window)
+                    .max(2 * pbs);
+                (count, w)
+            };
             let r = crate::segmented::run(
                 &job,
                 first,
@@ -1633,6 +1732,8 @@ fn download_streaming(job: Job<'_>, created_dest: bool, started: Instant) -> Res
                 &skip_ranges,
                 max_conns,
                 Some(window),
+                plan.min_split,
+                &ram_plan,
             );
             peak = r.1;
             r.0
@@ -1670,6 +1771,7 @@ fn download_streaming(job: Job<'_>, created_dest: bool, started: Instant) -> Res
                 skipped: false,
                 peak_connections: peak,
                 extracted: Some(rep),
+                peak_buffer_bytes: pool.peak_bytes(),
             })
         }
         (Err(xe), Err(ne))
@@ -1751,6 +1853,7 @@ fn network_loop<'a>(
 ) -> Result<()> {
     let progress = job.progress;
     let control = job.control;
+    let per_conn = crate::limits::Bucket::new(0);
     let mut offset = start;
     let mut offset_at_failure = u64::MAX;
     loop {
@@ -1820,7 +1923,16 @@ fn network_loop<'a>(
         };
         progress.connections.store(1, Relaxed);
         let before = offset;
-        let pumped = match pump(&mut l.c, &mut offset, to_writer, pool, progress, control) {
+        let pumped = match pump(
+            &mut l.c,
+            &mut offset,
+            to_writer,
+            pool,
+            progress,
+            control,
+            &job.spec.limits,
+            &per_conn,
+        ) {
             Ok(false) if total.is_some_and(|t| offset < t) && offset == before => {
                 Err(PumpError::Io(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -1892,6 +2004,7 @@ pub(crate) fn writer_gone() -> Error {
 
 /// Move body bytes into pooled buffers and hand them to the writer. Returns
 /// `Ok(true)` if stopped, `Ok(false)` at end of body.
+#[allow(clippy::too_many_arguments)]
 fn pump<S: io::Read + io::Write>(
     conn: &mut Conn<S>,
     offset: &mut u64,
@@ -1899,8 +2012,13 @@ fn pump<S: io::Read + io::Write>(
     pool: &BufferPool,
     progress: &Progress,
     control: &Control,
+    limits: &Limits,
+    per_conn: &crate::limits::Bucket,
 ) -> std::result::Result<bool, PumpError> {
     loop {
+        // Live limits: RAM budget and per-connection cap.
+        pool.fit_ram(limits.ram(DEFAULT_RAM), 4);
+        per_conn.set_rate(limits.per_connection_bps.load(Relaxed));
         let Some(mut buf) = pool.get(control) else {
             return if control.stopped().is_some() {
                 Ok(true)
@@ -1912,7 +2030,12 @@ fn pump<S: io::Read + io::Write>(
         let mut end = false;
         let mut err = None;
         while fill < buf.len() {
-            match conn.read_body(&mut buf[fill..]) {
+            let step = limits
+                .download
+                .chunk()
+                .min(per_conn.chunk())
+                .min(buf.len() - fill);
+            match conn.read_body(&mut buf[fill..fill + step]) {
                 Ok(0) => {
                     end = true;
                     break;
@@ -1920,6 +2043,8 @@ fn pump<S: io::Read + io::Write>(
                 Ok(n) => {
                     fill += n;
                     progress.received.fetch_add(n as u64, Relaxed);
+                    limits.download.take(n as u64, control);
+                    per_conn.take(n as u64, control);
                 }
                 Err(e) => {
                     err = Some(e);
@@ -1962,11 +2087,14 @@ fn writer_loop(
     spath: &Path,
     interval: Duration,
     written: &Mutex<RangeSet>,
+    limits: &Limits,
+    control: &Control,
 ) -> io::Result<()> {
     let mut last_ckpt = Instant::now();
     for msg in rx {
         match msg {
             Msg::Data { offset, len, buf } => {
+                limits.disk.take(len as u64, control);
                 write_all_at(file, &buf[..len], offset)?;
                 written.lock().unwrap().insert(offset, offset + len as u64);
                 progress.written.fetch_add(len as u64, Relaxed);
@@ -2142,9 +2270,20 @@ mod tests {
                 out
             }
         });
-        let stopped = pump(&mut c, &mut offset, &tx, &pool, &progress, &control)
-            .ok()
-            .unwrap();
+        let limits = Limits::default();
+        let pc = crate::limits::Bucket::new(0);
+        let stopped = pump(
+            &mut c,
+            &mut offset,
+            &tx,
+            &pool,
+            &progress,
+            &control,
+            &limits,
+            &pc,
+        )
+        .ok()
+        .unwrap();
         drop(tx);
         assert!(!stopped);
         assert_eq!(collector.join().unwrap(), body);

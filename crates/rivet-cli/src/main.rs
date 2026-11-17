@@ -34,6 +34,22 @@ OPTIONS:
     -e, --exclude <PATS>       Don't install matching files (repeatable)
         --link                 Junction in --dest for each \"dir/**\" route (one folder view)
     -l, --list                 Show where every file would go (implies --dry-run)
+
+LIMITS (sizes: 500K, 20M, 1.5G = bytes or bytes/s; all adjustable live):
+    -p, --profile <NAME>       max | balanced | quiet | background   [default: balanced]
+        --limit-down <RATE>    Total download cap
+        --limit-conn <RATE>    Per-connection cap
+        --limit-disk <RATE>    Disk write cap
+        --cpu <PERCENT>        Hard CPU cap, % of the whole machine (Job Object)
+        --threads <N>          Worker threads for decompression and writing
+        --ram <SIZE>           Buffer memory budget (the pipeline adapts to it)
+        --cores <LIST>         Only use these CPUs: 8-15, 0,2,4, or !0-1 (all but)
+        --priority <P>         idle | low | normal | high
+        --background           Windows background mode (low CPU, I/O, memory priority)
+        --eco                  EcoQoS: prefer efficient cores and low clocks
+        --io-low               Low I/O priority for every file written
+    While running, type a command and Enter to change limits live:
+        down 5M | conn 1M | disk 20M | cpu 30 | ram 32M | connections 4 | off
         --window <MIB>         Streaming extraction read-ahead (RAM) [default: 16]
         --sha256 <HEX>         Verify SHA-256 while downloading
         --blake3 <HEX>         Verify BLAKE3 while downloading
@@ -90,6 +106,7 @@ fn looks_like_archive(name: &str) -> bool {
 struct Args {
     spec: DownloadSpec,
     list: bool,
+    profile: rivet_core::limits::Profile,
     extract: ExtractMode,
     dry_run: bool,
     silent: bool,
@@ -105,6 +122,11 @@ fn parse_args() -> Result<Option<Args>, String> {
     let (mut dry_run, mut silent, mut stats) = (false, false, false);
     let mut extract = ExtractMode::Auto;
     let (mut routes, mut includes, mut excludes) = (Vec::new(), Vec::new(), Vec::new());
+    use rivet_core::limits::{Profile, parse_size};
+    let mut profile = Profile::Balanced;
+    type Override = Box<dyn Fn(&mut rivet_core::limits::LimitSettings)>;
+    let mut ov: Vec<Override> = Vec::new();
+    let mut explicit_conns: Option<u32> = None;
     let mut list = false;
     let mut expected: Option<Expected> = None;
     fn val(p: &mut lexopt::Parser) -> Result<String, String> {
@@ -143,9 +165,67 @@ fn parse_args() -> Result<Option<Args>, String> {
                         download::MAX_CONNECTIONS
                     ));
                 }
-                spec.max_connections = c;
-                spec.initial_connections = spec.initial_connections.min(c);
+                explicit_conns = Some(c);
             }
+            Short('p') | Long("profile") => {
+                let v = val(&mut p)?;
+                profile = Profile::parse(&v).ok_or(format!(
+                    "unknown profile \"{v}\" (max, balanced, quiet, background)"
+                ))?;
+            }
+            Long("limit-down") => {
+                let v = parse_size(&val(&mut p)?)?;
+                ov.push(Box::new(move |s| s.download_bps = v));
+            }
+            Long("limit-conn") => {
+                let v = parse_size(&val(&mut p)?)?;
+                ov.push(Box::new(move |s| s.per_connection_bps = v));
+            }
+            Long("limit-disk") => {
+                let v = parse_size(&val(&mut p)?)?;
+                ov.push(Box::new(move |s| s.disk_bps = v));
+            }
+            Long("ram") => {
+                let v = parse_size(&val(&mut p)?)?;
+                if v < 1 << 20 {
+                    return Err("--ram must be at least 1M".into());
+                }
+                ov.push(Box::new(move |s| s.ram_bytes = v));
+            }
+            Long("cpu") => {
+                let v: u32 = n(&mut p, "--cpu")?;
+                if !(1..=100).contains(&v) {
+                    return Err("--cpu must be 1-100 (% of the whole machine)".into());
+                }
+                ov.push(Box::new(move |s| s.cpu_percent = v));
+            }
+            Long("threads") => {
+                let v: u32 = n(&mut p, "--threads")?;
+                ov.push(Box::new(move |s| s.threads = v.max(1)));
+            }
+            Long("cores") => {
+                let v = rivet_core::limits::parse_cores(&val(&mut p)?)?;
+                ov.push(Box::new(move |s| s.cores = Some(v.clone())));
+            }
+            Long("priority") => {
+                use rivet_platform::limits::Priority;
+                let v = match val(&mut p)?.to_ascii_lowercase().as_str() {
+                    "idle" => Priority::Idle,
+                    "low" | "below" | "belownormal" => Priority::BelowNormal,
+                    "normal" => Priority::Normal,
+                    "above" | "abovenormal" => Priority::AboveNormal,
+                    "high" => Priority::High,
+                    o => {
+                        return Err(format!(
+                            "--priority must be idle, low, normal or high (got \"{o}\")"
+                        ));
+                    }
+                };
+                ov.push(Box::new(move |s| s.priority = v));
+            }
+            Long("background") => ov.push(Box::new(|s| s.background = true)),
+            Long("eco") => ov.push(Box::new(|s| s.eco_qos = true)),
+            Long("io-low") => ov.push(Box::new(|s| s.io_low = true)),
             Long("min-split") => spec.min_split = n::<u64>(&mut p, "--min-split")? * 1024,
             Short('x') | Long("extract") => extract = ExtractMode::Yes,
             Long("no-extract") => extract = ExtractMode::No,
@@ -241,6 +321,18 @@ fn parse_args() -> Result<Option<Args>, String> {
         ExtractMode::No => false,
         ExtractMode::Auto => looks_like_archive(&name_hint),
     };
+    let mut settings = profile.settings();
+    for f in &ov {
+        f(&mut settings);
+    }
+    if let Some(c) = explicit_conns {
+        settings.max_connections = c;
+    }
+    if settings.max_connections > 0 {
+        spec.max_connections = settings.max_connections;
+        spec.initial_connections = spec.initial_connections.min(settings.max_connections);
+    }
+    spec.limits = std::sync::Arc::new(rivet_core::limits::Limits::new(&settings));
     let routed = !spec.rules.is_empty() || !spec.select.is_all() || spec.link;
     if routed && extract == ExtractMode::No {
         return Err(
@@ -253,6 +345,7 @@ fn parse_args() -> Result<Option<Args>, String> {
     Ok(Some(Args {
         spec,
         list,
+        profile,
         extract,
         dry_run,
         silent,
@@ -444,6 +537,7 @@ fn main() -> ExitCode {
             rules: args.spec.rules.clone(),
             select: args.spec.select.clone(),
             link: args.spec.link,
+            limits: args.spec.limits.clone(),
         };
         if args.dry_run {
             return match rivet_core::extract::list_file(std::path::Path::new(&args.spec.url)) {
@@ -461,7 +555,10 @@ fn main() -> ExitCode {
         out.line(&format!("Extracting {}", args.spec.url));
         let r = std::thread::scope(|s| {
             if !args.silent {
-                s.spawn(|| progress_loop(&progress, &done, &out));
+                s.spawn(|| progress_loop(&progress, &done, &out, &args.spec.limits));
+            }
+            for w in args.spec.limits.apply_os() {
+                out.line(&format!("  warning: {w}"));
             }
             let r = rivet_core::extract::extract_file(
                 std::path::Path::new(&args.spec.url),
@@ -517,6 +614,11 @@ fn main() -> ExitCode {
     }
 
     out.line(&format!("Source: {}", args.spec.url));
+    out.line(&format!(
+        "  profile: {}{}",
+        args.profile.name(),
+        describe_limits(&args.spec.limits.settings())
+    ));
     if args.spec.extract {
         out.line(&format!(
             "  extracting into {}{}",
@@ -560,7 +662,12 @@ fn main() -> ExitCode {
 
     let result = std::thread::scope(|s| {
         if !args.silent {
-            s.spawn(|| progress_loop(&progress, &done, &out));
+            s.spawn(|| progress_loop(&progress, &done, &out, &args.spec.limits));
+            if std::io::stdin().is_terminal() {
+                let limits = args.spec.limits.clone();
+                // Detached: a blocking console read must not hold up exit.
+                std::thread::spawn(move || live_commands(limits));
+            }
         }
         let r = download::download(&args.spec, &progress, &control, &on_event);
         done.store(true, Ordering::Relaxed);
@@ -706,11 +813,23 @@ fn print_layout(
 fn print_stats(on: bool, t0: Instant) {
     if on {
         let m = rivet_platform::process::memory_stats();
+        let wall = t0.elapsed().as_secs_f64();
+        let cpu = rivet_platform::limits::process_cpu_time().as_secs_f64();
+        let cores = rivet_platform::limits::cpu_selection();
         eprintln!(
-            "stats: wall {:.3}s, peak working set {}, peak private {}",
-            t0.elapsed().as_secs_f64(),
+            "stats: wall {wall:.3}s, cpu {cpu:.3}s ({:.1}% of machine), peak working set {}, peak private {}, cores {}",
+            cpu / wall.max(1e-9) / rivet_platform::limits::logical_cpus() as f64 * 100.0,
             human(m.peak_working_set),
-            human(m.peak_private_bytes)
+            human(m.peak_private_bytes),
+            if cores.is_empty() {
+                "all".to_string()
+            } else {
+                cores
+                    .iter()
+                    .map(|c| c.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            }
         );
     }
 }
@@ -759,8 +878,105 @@ fn print_extract_report(
     }
 }
 
+/// Short summary of the active caps for the start banner.
+fn describe_limits(s: &rivet_core::limits::LimitSettings) -> String {
+    let mut v = Vec::new();
+    if s.download_bps > 0 {
+        v.push(format!("down {}/s", human(s.download_bps)));
+    }
+    if s.per_connection_bps > 0 {
+        v.push(format!("{}/s per connection", human(s.per_connection_bps)));
+    }
+    if s.disk_bps > 0 {
+        v.push(format!("disk {}/s", human(s.disk_bps)));
+    }
+    if s.cpu_percent > 0 {
+        v.push(format!("CPU {}%", s.cpu_percent));
+    }
+    if s.ram_bytes > 0 {
+        v.push(format!("RAM {}", human(s.ram_bytes)));
+    }
+    if let Some(c) = &s.cores {
+        v.push(format!("cores {c:?}"));
+    }
+    if s.background {
+        v.push("background mode".into());
+    }
+    if s.eco_qos {
+        v.push("EcoQoS".into());
+    }
+    if v.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", v.join(", "))
+    }
+}
+
+/// Console commands that change limits while a job runs.
+fn live_commands(limits: Arc<rivet_core::limits::Limits>) {
+    use rivet_core::limits::parse_size;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if std::io::stdin().read_line(&mut line).unwrap_or(0) == 0 {
+            return;
+        }
+        let mut it = line.split_whitespace();
+        let (Some(cmd), arg) = (it.next(), it.next()) else {
+            continue;
+        };
+        let mut s = limits.settings();
+        let size = |a: Option<&str>| a.map(parse_size).transpose().ok().flatten();
+        let ok = match (cmd.to_ascii_lowercase().as_str(), arg) {
+            ("down", a) => size(a).map(|v| s.download_bps = v).is_some(),
+            ("conn", a) => size(a).map(|v| s.per_connection_bps = v).is_some(),
+            ("disk", a) => size(a).map(|v| s.disk_bps = v).is_some(),
+            ("ram", a) => size(a).map(|v| s.ram_bytes = v.max(1 << 20)).is_some(),
+            ("cpu", Some(a)) => a.parse::<u32>().map(|v| s.cpu_percent = v.min(100)).is_ok(),
+            ("connections", Some(a)) => a
+                .parse::<u32>()
+                .map(|v| s.max_connections = v.clamp(1, 16))
+                .is_ok(),
+            ("threads", Some(a)) => a.parse::<u32>().map(|v| s.threads = v.max(1)).is_ok(),
+            ("off", _) => {
+                s.download_bps = 0;
+                s.per_connection_bps = 0;
+                s.disk_bps = 0;
+                s.cpu_percent = 0;
+                true
+            }
+            _ => false,
+        };
+        if ok {
+            for w in limits.set(&s) {
+                eprintln!("  warning: {w}");
+            }
+            eprintln!("  limits now:{}", describe_limits(&s));
+        } else {
+            eprintln!(
+                "  commands: down 5M | conn 1M | disk 20M | cpu 30 | ram 32M | connections 4 | threads 2 | off   (0 = unlimited)"
+            );
+        }
+    }
+}
+
 /// Live status line, at most 5 updates a second (every 5 s when not a terminal).
-fn progress_loop(progress: &Progress, done: &AtomicBool, out: &Out) {
+fn progress_loop(
+    progress: &Progress,
+    done: &AtomicBool,
+    out: &Out,
+    limits: &rivet_core::limits::Limits,
+) {
+    let ncpu = rivet_platform::limits::logical_cpus() as f64;
+    let waits = |l: &rivet_core::limits::Limits| {
+        [
+            l.download.waited_ns.load(Ordering::Relaxed),
+            l.disk.waited_ns.load(Ordering::Relaxed),
+            l.window_wait_ns.load(Ordering::Relaxed),
+        ]
+    };
+    let mut last_wait = waits(limits);
+    let mut last_cpu = rivet_platform::limits::process_cpu_time();
     let interval = if out.tty {
         Duration::from_millis(200)
     } else {
@@ -776,6 +992,27 @@ fn progress_loop(progress: &Progress, done: &AtomicBool, out: &Out) {
         }
         let snap = progress.snapshot();
         let dt = (now - last.0).as_secs_f64();
+        // What is holding the job back right now?
+        let w = waits(limits);
+        let busy = |i: usize| (w[i] - last_wait[i]) as f64 / 1e9 / dt > 0.3;
+        let cpu_now = rivet_platform::limits::process_cpu_time();
+        let cpu_use = (cpu_now - last_cpu).as_secs_f64() / dt / ncpu * 100.0;
+        let cap = limits.cpu_percent.load(Ordering::Relaxed) as f64;
+        let mut limited = Vec::new();
+        if busy(0) {
+            limited.push("download cap");
+        }
+        if busy(1) {
+            limited.push("disk cap");
+        }
+        if cap > 0.0 && cpu_use >= cap * 0.85 {
+            limited.push("CPU cap");
+        }
+        if busy(2) && limited.is_empty() {
+            limited.push("extraction speed");
+        }
+        last_wait = w;
+        last_cpu = cpu_now;
         let inst = (snap.received.saturating_sub(last.1)) as f64 / dt;
         rate = if rate == 0.0 {
             inst
@@ -812,6 +1049,13 @@ fn progress_loop(progress: &Progress, done: &AtomicBool, out: &Out) {
                 snap.extracted_files,
                 human(snap.extracted_bytes)
             ));
+        }
+        line.push_str(&format!(
+            "  | RAM {}",
+            human(rivet_platform::process::memory_stats().private_bytes)
+        ));
+        if !limited.is_empty() {
+            line.push_str(&format!("  [limited by {}]", limited.join(", ")));
         }
         out.progress(&line);
     }

@@ -77,6 +77,8 @@ pub struct ExtractOptions {
     pub select: crate::route::Selection,
     /// Junctions for whole-folder rules (`--link`).
     pub link: bool,
+    /// Live resource limits (disk write cap, threads, I/O priority).
+    pub limits: std::sync::Arc<crate::limits::Limits>,
 }
 
 impl ExtractOptions {
@@ -104,6 +106,7 @@ impl Default for ExtractOptions {
             rules: Vec::new(),
             select: Default::default(),
             link: false,
+            limits: Default::default(),
         }
     }
 }
@@ -315,16 +318,24 @@ pub fn extract_from(
     let mut sink = OutputSink::new(
         opts.router(dest),
         opts.overwrite,
-        opts.writers,
+        opts.writers.min(opts.limits.thread_budget()),
         opts.log_path.clone(),
         opts.tag.clone(),
+        opts.limits.clone(),
         control,
         progress,
     )?;
     let mut warn = Vec::new();
-    match run(input, name_hint, cd, &mut sink, &mut warn)
-        .and_then(|f| sink.wait_written().map(|_| f))
-        .and_then(|f| before_commit().map(|_| f))
+    match run(
+        input,
+        name_hint,
+        cd,
+        &mut sink,
+        &mut warn,
+        opts.limits.thread_budget(),
+    )
+    .and_then(|f| sink.wait_written().map(|_| f))
+    .and_then(|f| before_commit().map(|_| f))
     {
         Ok(format) => {
             let stats = sink.finish()?;
@@ -362,6 +373,7 @@ fn run(
     cd: Option<&[CdEntry]>,
     sink: &mut OutputSink,
     warn: &mut Warnings,
+    threads: usize,
 ) -> Result<String> {
     let head = take_head(input, 512).map_err(io_err)?;
     // A known central directory means zip, even if something (a
@@ -392,11 +404,7 @@ fn run(
         }
         Format::Xz => {
             let stream = liblzma::stream::MtStreamBuilder::new()
-                .threads(
-                    std::thread::available_parallelism()
-                        .map_or(1, |n| n.get())
-                        .min(8) as u32,
-                )
+                .threads(threads.clamp(1, 8) as u32)
                 .memlimit_threading(256 << 20)
                 .memlimit_stop(u64::MAX)
                 .decoder()

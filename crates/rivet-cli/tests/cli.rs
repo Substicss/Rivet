@@ -110,6 +110,137 @@ fn kill_mid_download_then_resume() {
     assert!(!dir.join(".rivet").exists());
 }
 
+/// "(12.3% of machine)" and "cores 0,1" from `--stats`.
+fn stats(o: &Output) -> (f64, String) {
+    let err = String::from_utf8_lossy(&o.stderr).to_string();
+    let line = err
+        .lines()
+        .find(|l| l.starts_with("stats:"))
+        .unwrap_or_else(|| panic!("{err}"));
+    let pct: f64 = line
+        .split('(')
+        .nth(1)
+        .unwrap()
+        .split('%')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let cores = line.rsplit("cores ").next().unwrap().trim().to_string();
+    (pct, cores)
+}
+
+/// A CPU-heavy job: a large multi-block .xz (decoded on many threads).
+fn big_xz(dir: &Path) -> PathBuf {
+    use std::io::Write;
+    std::fs::create_dir_all(dir).unwrap();
+    let p = dir.join("big.bin.xz");
+    let mut data = Vec::with_capacity(384 << 20);
+    let mut x = 0x2545_F491u32;
+    while data.len() < 384 << 20 {
+        // Half random, half repetitive: real work for the decoder.
+        for _ in 0..4096 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            data.push((x >> 24) as u8);
+        }
+        data.extend_from_slice(&[b'r'; 4096]);
+    }
+    let mut e = liblzma::write::XzEncoder::new_parallel(Vec::new(), 1);
+    e.write_all(&data).unwrap();
+    std::fs::write(&p, e.finish().unwrap()).unwrap();
+    p
+}
+
+#[test]
+fn cpu_cap_is_enforced() {
+    let src = tmpdir("cpu-src");
+    let archive = big_xz(&src);
+    let a = d(&archive).to_string();
+    let free_dir = tmpdir("cpu-free");
+    let o = cli(&[
+        &a,
+        "--dest",
+        d(&free_dir),
+        "--stats",
+        "-s",
+        "--profile",
+        "max",
+    ]);
+    assert!(o.status.success(), "{}", text(&o));
+    let (free, _) = stats(&o);
+    let capped_dir = tmpdir("cpu-capped");
+    let o = cli(&[
+        &a,
+        "--dest",
+        d(&capped_dir),
+        "--stats",
+        "-s",
+        "--profile",
+        "max",
+        "--cpu",
+        "10",
+    ]);
+    assert!(o.status.success(), "{}", text(&o));
+    let (capped, _) = stats(&o);
+    eprintln!("cpu use: uncapped {free:.1}%, capped {capped:.1}% (cap 10%)");
+    assert!(
+        capped <= 11.0,
+        "capped run used {capped:.1}% of the machine (cap 10%)"
+    );
+    assert!(free > capped, "uncapped {free:.1}% vs capped {capped:.1}%");
+    let _ = std::fs::remove_dir_all(src);
+    let _ = std::fs::remove_dir_all(free_dir);
+    let _ = std::fs::remove_dir_all(capped_dir);
+}
+
+#[test]
+fn core_selection_is_applied() {
+    let (_srv, url) = server(Content::Generated {
+        len: 100_000,
+        seed: 9,
+    });
+    let dir = tmpdir("cores");
+    let o = cli(&[&url, "--dest", d(&dir), "--stats", "-s", "--cores", "0-1"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(stats(&o).1, "0,1");
+    let dir = tmpdir("cores-all");
+    let o = cli(&[&url, "--dest", d(&dir), "--stats", "-s"]);
+    assert_eq!(stats(&o).1, "all");
+}
+
+#[test]
+fn profiles_and_limit_flags_parse() {
+    let (_srv, url) = server(Content::Generated { len: 1000, seed: 3 });
+    let dir = tmpdir("profiles");
+    for args in [
+        vec!["--profile", "quiet"],
+        vec!["--profile", "background", "--limit-down", "20M"],
+        vec![
+            "--limit-conn",
+            "1.5M",
+            "--limit-disk",
+            "50M",
+            "--ram",
+            "32M",
+            "--threads",
+            "2",
+        ],
+        vec!["--priority", "low", "--eco", "--io-low"],
+    ] {
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut a = vec![url.as_str(), "--dest", d(&dir), "-s"];
+        a.extend(args.iter().copied());
+        let o = cli(&a);
+        assert!(o.status.success(), "{args:?}: {}", text(&o));
+    }
+    assert_eq!(cli(&[&url, "--profile", "turbo"]).status.code(), Some(2));
+    assert_eq!(cli(&[&url, "--cpu", "0"]).status.code(), Some(2));
+    assert_eq!(cli(&[&url, "--limit-down", "fast"]).status.code(), Some(2));
+    assert_eq!(cli(&[&url, "--cores", "9-3"]).status.code(), Some(2));
+}
+
 #[test]
 fn dry_run_writes_nothing() {
     let (_srv, url) = server(Content::Generated { len: 1000, seed: 1 });

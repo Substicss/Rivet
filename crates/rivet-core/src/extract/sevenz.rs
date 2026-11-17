@@ -79,9 +79,10 @@ pub fn extract_7z(
     let mut sink = OutputSink::new(
         opts.router(dest),
         opts.overwrite,
-        opts.writers,
+        opts.writers.min(opts.limits.thread_budget()),
         opts.log_path.clone(),
         opts.tag.clone(),
+        opts.limits.clone(),
         control,
         progress,
     )?;

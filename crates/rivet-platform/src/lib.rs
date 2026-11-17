@@ -3,6 +3,7 @@
 //! be added without touching `rivet-core`.
 
 pub mod fs;
+pub mod limits;
 pub mod net;
 pub mod process;
 pub mod storage;

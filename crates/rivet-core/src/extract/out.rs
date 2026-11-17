@@ -50,6 +50,8 @@ enum WMsg {
 struct Shared {
     err: Mutex<Option<(PathBuf, io::Error)>>,
     log: Mutex<Option<File>>,
+    /// Set on rollback/suspend so writers stop pacing for a disk cap.
+    stop: Control,
 }
 
 struct Cur {
@@ -120,12 +122,14 @@ impl<'a> OutputSink<'a> {
     /// `log_path`: append-only record of finished files, for resume. If it
     /// exists, files listed there (and still present with the right size)
     /// are skipped instead of rewritten.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         router: Router,
         overwrite: Overwrite,
         writers: usize,
         log_path: Option<PathBuf>,
         tag: Option<String>,
+        limits: std::sync::Arc<crate::limits::Limits>,
         control: &'a Control,
         progress: &'a Progress,
     ) -> Result<Self> {
@@ -194,6 +198,7 @@ impl<'a> OutputSink<'a> {
         let shared = Arc::new(Shared {
             err: Mutex::new(None),
             log: Mutex::new(log),
+            stop: Control::new(),
         });
         let pool = BufferPool::new(CHUNK, writers * 4 + 4);
         let mut txs = Vec::new();
@@ -202,11 +207,12 @@ impl<'a> OutputSink<'a> {
             let (tx, rx) = bounded::<WMsg>(8);
             let pool = pool.clone();
             let shared = shared.clone();
+            let limits = limits.clone();
             handles.push(
                 std::thread::Builder::new()
                     .name(format!("rivet-out-{i}"))
                     .stack_size(256 * 1024)
-                    .spawn(move || writer(rx, pool, shared))
+                    .spawn(move || writer(rx, pool, shared, limits))
                     .expect("spawn output writer"),
             );
             txs.push(tx);
@@ -614,6 +620,7 @@ impl<'a> OutputSink<'a> {
     /// later run can skip finished files.
     pub fn suspend(mut self) {
         self.cur = None;
+        self.shared.stop.interrupt();
         self.join();
         for (tmp, _) in std::mem::take(&mut self.replace) {
             let _ = fs::remove_file(tmp);
@@ -624,6 +631,7 @@ impl<'a> OutputSink<'a> {
     /// files from earlier runs of the same job) and pending replacements.
     pub fn rollback(mut self) {
         self.cur = None;
+        self.shared.stop.cancel();
         self.join();
         self.rollback_inner();
     }
@@ -720,7 +728,12 @@ impl Drop for OutputSink<'_> {
     }
 }
 
-fn writer(rx: Receiver<WMsg>, pool: BufferPool, shared: Arc<Shared>) {
+fn writer(
+    rx: Receiver<WMsg>,
+    pool: BufferPool,
+    shared: Arc<Shared>,
+    limits: Arc<crate::limits::Limits>,
+) {
     struct Open {
         f: File,
         path: PathBuf,
@@ -744,6 +757,9 @@ fn writer(rx: Receiver<WMsg>, pool: BufferPool, shared: Arc<Shared>) {
                     .truncate(true)
                     .open(&path)
                     .and_then(|f| {
+                        if limits.io_low.load(Relaxed) {
+                            let _ = rivet_platform::limits::set_file_io_low(&f, true);
+                        }
                         if let Some(n) = prealloc {
                             f.set_len(n)?;
                         }
@@ -769,6 +785,7 @@ fn writer(rx: Receiver<WMsg>, pool: BufferPool, shared: Arc<Shared>) {
             }
             WMsg::Data { id, buf, len } => {
                 if let Some(o) = open.get_mut(&id) {
+                    limits.disk.take(len as u64, &shared.stop);
                     match o.f.write_all(&buf[..len]) {
                         Ok(()) => o.written += len as u64,
                         Err(e) => {
