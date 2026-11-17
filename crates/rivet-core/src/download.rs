@@ -87,6 +87,13 @@ pub struct DownloadSpec {
     /// Streaming extraction: how far (bytes) connections may run ahead of the
     /// extractor. Bounds the RAM used to reorder out-of-order data.
     pub stream_window: u64,
+    /// Routing rules for extracted files (first match wins).
+    pub rules: Vec<crate::route::Rule>,
+    /// Which archive entries to install. For zips on servers with byte
+    /// ranges, unselected entries aren't downloaded at all.
+    pub select: crate::route::Selection,
+    /// Junctions in `dest_dir` for whole-folder rules.
+    pub link: bool,
 }
 
 impl DownloadSpec {
@@ -113,6 +120,9 @@ impl DownloadSpec {
             keep_archive: false,
             extract_writers: 4,
             stream_window: 16 << 20,
+            rules: Vec::new(),
+            select: Default::default(),
+            link: false,
         }
     }
 }
@@ -165,6 +175,9 @@ pub struct Plan {
     pub mirrors: Vec<MirrorPlan>,
     /// Parallel connections the real run may use.
     pub max_connections: u32,
+    /// Archive entries, when they can be listed before downloading (zips on
+    /// servers with byte ranges).
+    pub entries: Option<Vec<crate::extract::EntryInfo>>,
 }
 
 impl Plan {
@@ -377,9 +390,22 @@ impl<'a> Job<'a> {
         if_range: Option<&str>,
         attempts: &mut u32,
     ) -> std::result::Result<(Link<'a>, Accepted), Fail> {
+        self.request_retrying_to(start, None, if_range, attempts)
+    }
+
+    /// As [`Self::request_retrying`], optionally bounded to `..=range_end`.
+    fn request_retrying_to(
+        &self,
+        start: u64,
+        range_end: Option<u64>,
+        if_range: Option<&str>,
+        attempts: &mut u32,
+    ) -> std::result::Result<(Link<'a>, Accepted), Fail> {
         let mut send_range = true;
         loop {
-            match self.request(&self.url, start, None, if_range, send_range, true, None) {
+            match self.request(
+                &self.url, start, range_end, if_range, send_range, true, None,
+            ) {
                 Ok((link, resp, acc)) => {
                     // 416 at offset 0 means an empty file: ask again without Range.
                     if resp.status == 416 {
@@ -655,7 +681,14 @@ pub fn plan(spec: &DownloadSpec, control: &Control) -> Result<Plan> {
         .map(|s| RangeSet::from_ranges(&s.done).len())
         .unwrap_or(0);
     let segmented = acc.ranges && total.is_some_and(|t| t >= 2 * spec.min_split);
+    let entries = if spec.extract {
+        prefetch_central_directory(&job, &acc, &file_name)
+            .map(|(cd, _)| crate::extract::from_central_directory(&cd))
+    } else {
+        None
+    };
     Ok(Plan {
+        entries,
         url: spec.url.clone(),
         hosts: hosts.lock().unwrap().clone(),
         final_url: acc.final_url.to_string(),
@@ -1018,7 +1051,7 @@ fn finish<'a>(
     let archive_done = AtomicBool::new(false);
     let verdict_cell: Mutex<Option<Result<()>>> = Mutex::new(None);
     let cd = if spec.extract {
-        prefetch_central_directory(&job, &acc, &file_name)
+        prefetch_central_directory(&job, &acc, &file_name).map(|(cd, _)| cd)
     } else {
         None
     };
@@ -1096,7 +1129,7 @@ fn finish<'a>(
         let net_result = if segmented {
             let r = crate::segmented::run(
                 &job,
-                link.unwrap(),
+                link,
                 &acc,
                 &to_writer,
                 &pool,
@@ -1361,7 +1394,7 @@ fn prefetch_central_directory(
     job: &Job<'_>,
     acc: &Accepted,
     name: &str,
-) -> Option<Vec<crate::extract::CdEntry>> {
+) -> Option<(Vec<crate::extract::CdEntry>, u64)> {
     let total = acc.total?;
     if !acc.ranges || !name.to_ascii_lowercase().ends_with(".zip") {
         return None;
@@ -1374,13 +1407,13 @@ fn prefetch_central_directory(
             })
             .map_err(|f| io::Error::other(fail_to_error(f).message))
     };
-    match crate::extract::read_central_directory(total, &mut ra) {
-        Ok(cd) => {
+    match crate::extract::read_central_directory_at(total, &mut ra) {
+        Ok((cd, cd_start)) => {
             (job.events)(Event::Info(format!(
                 "read the zip index up front ({} entries)",
                 cd.len()
             )));
-            Some(cd)
+            Some((cd, cd_start))
         }
         Err(e) => {
             (job.events)(Event::Info(format!(
@@ -1397,6 +1430,9 @@ fn extract_opts(spec: &DownloadSpec, tag: &str) -> crate::extract::ExtractOption
         writers: spec.extract_writers,
         log_path: Some(extract_log_path(&spec.dest_dir, &spec.url)),
         tag: Some(tag.to_string()),
+        rules: spec.rules.clone(),
+        select: spec.select.clone(),
+        link: spec.link,
     }
 }
 
@@ -1462,9 +1498,23 @@ fn download_streaming(job: Job<'_>, created_dest: bool, started: Instant) -> Res
     let control = job.control;
     let dest = &spec.dest_dir;
     let mut attempts = 0u32;
+    // Picking components from a zip: probe with one byte instead of opening
+    // the whole file, since most of it may never be needed.
+    let picking = !spec.select.is_all()
+        && spec
+            .file_name
+            .clone()
+            .or_else(|| job.url.file_name_hint())
+            .is_some_and(|n| n.to_ascii_lowercase().ends_with(".zip"));
     let (link, acc) = job
-        .request_retrying(0, None, &mut attempts)
+        .request_retrying_to(0, picking.then_some(0), None, &mut attempts)
         .map_err(fail_to_error)?;
+    // A 206 probe body is useless for streaming; a 200 is the whole file.
+    let link = if picking && acc.ranges {
+        None
+    } else {
+        Some(link)
+    };
     let name = choose_name(spec, None, &acc);
     let total = acc.total;
     progress
@@ -1479,10 +1529,40 @@ fn download_streaming(job: Job<'_>, created_dest: bool, started: Instant) -> Res
         ));
     }
     let tag = archive_tag(total, &acc.validator);
-    let cd = prefetch_central_directory(&job, &acc, &name);
+    let index = prefetch_central_directory(&job, &acc, &name);
 
     let max_conns = spec.max_connections.clamp(1, MAX_CONNECTIONS) as usize;
     let segmented = acc.ranges && max_conns > 1 && total.is_some_and(|t| t >= 2 * spec.min_split);
+
+    // Component picker on a zip with a known index: never download the byte
+    // ranges of unselected entries (mark them done). Not when hashing the
+    // whole archive, which needs every byte.
+    let mut skip_ranges = RangeSet::new();
+    if let (Some((cd, cd_start)), Some(t)) = (&index, total)
+        && !spec.select.is_all()
+        && spec.expected.is_none()
+        && acc.ranges
+    {
+        let mut needed = RangeSet::new();
+        for (i, e) in cd.iter().enumerate() {
+            let end = cd.get(i + 1).map(|n| n.offset).unwrap_or(*cd_start);
+            let wanted = crate::extract::path::safe_path(&e.name)
+                .ok()
+                .flatten()
+                .is_some_and(|p| spec.select.wants(&crate::extract::slash(&p.rel)));
+            if wanted {
+                needed.insert(e.offset, end);
+            }
+        }
+        skip_ranges = RangeSet::from_ranges(&needed.gaps(t));
+        (job.events)(Event::Info(format!(
+            "downloading only the selected files: {} of {}",
+            human(needed.len()),
+            human(t)
+        )));
+    }
+    let cd = index.map(|(cd, _)| cd);
+    let first_needed = total.and_then(|t| skip_ranges.gaps(t).first().map(|g| g.0));
     let window = spec.stream_window.max(4 * spec.min_split);
     let bs = 256 * 1024usize;
     let buffers = (window / bs as u64) as usize
@@ -1538,15 +1618,19 @@ fn download_streaming(job: Job<'_>, created_dest: bool, started: Instant) -> Res
                 r
             })
             .expect("spawn extractor");
-        let net = if segmented {
+        let net = if total.is_some_and(|t| skip_ranges.covers(0, t)) {
+            Ok(()) // nothing selected: nothing to download
+        } else if segmented {
+            // The first response starts at 0; use it only if byte 0 is needed.
+            let first = link.filter(|_| first_needed == Some(0));
             let r = crate::segmented::run(
                 &job,
-                link,
+                first,
                 &acc,
                 &tx,
                 &pool,
                 total.unwrap(),
-                &RangeSet::new(),
+                &skip_ranges,
                 max_conns,
                 Some(window),
             );
@@ -1556,7 +1640,7 @@ fn download_streaming(job: Job<'_>, created_dest: bool, started: Instant) -> Res
             progress.connections.store(1, Relaxed);
             network_loop(
                 &job,
-                Some(link),
+                link,
                 &tx,
                 &pool,
                 0,
@@ -1578,7 +1662,7 @@ fn download_streaming(job: Job<'_>, created_dest: bool, started: Instant) -> Res
             progress.set_stage(Stage::Done);
             Ok(Outcome {
                 path: dest.clone(),
-                bytes: total.unwrap_or_else(|| progress.consumed.load(Relaxed)),
+                bytes: progress.received.load(Relaxed),
                 elapsed: started.elapsed(),
                 resumed_from: 0,
                 digest: spec.expected.as_ref().map(|e| (e.algo, e.digest.clone())),

@@ -471,7 +471,7 @@ fn case_only_collision_is_an_error() {
     let dest = tmpdir("case");
     let e = run_bytes(&z, "c.zip", &dest, &opts()).unwrap_err();
     assert_eq!(e.kind, ErrorKind::Exists);
-    assert!(e.message.contains("same name"), "{e}");
+    assert!(e.message.contains("case-insensitive"), "{e}");
     assert_empty(&dest);
 }
 

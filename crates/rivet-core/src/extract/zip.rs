@@ -98,6 +98,15 @@ pub fn read_central_directory(
     total: u64,
     read_at: &mut dyn FnMut(u64, usize) -> io::Result<Vec<u8>>,
 ) -> std::result::Result<Vec<CdEntry>, String> {
+    read_central_directory_at(total, read_at).map(|(cd, _)| cd)
+}
+
+/// Like [`read_central_directory`], also returning where the central
+/// directory starts (the end of the last entry's data).
+pub fn read_central_directory_at(
+    total: u64,
+    read_at: &mut dyn FnMut(u64, usize) -> io::Result<Vec<u8>>,
+) -> std::result::Result<(Vec<CdEntry>, u64), String> {
     let tail_len = total.min(65_535 + 22 + 20) as usize;
     let tail_start = total - tail_len as u64;
     let tail = read_at(tail_start, tail_len).map_err(|e| e.to_string())?;
@@ -185,7 +194,7 @@ pub fn read_central_directory(
         i = end;
     }
     out.sort_by_key(|e| e.offset);
-    Ok(out)
+    Ok((out, cd_off + delta))
 }
 
 /// mtime from the extra fields (NTFS, then Unix timestamp), else DOS local time.
@@ -235,14 +244,34 @@ pub(super) fn extract_zip(
     warn: &mut Warnings,
 ) -> Result<()> {
     if let Some(cd) = cd {
-        let total: u64 = cd.iter().filter(|e| !e.dir).map(|e| e.usize).sum();
-        sink.check_space(total)?;
+        let names: Vec<(String, u64)> = cd
+            .iter()
+            .filter(|e| !e.dir)
+            .filter_map(|e| {
+                safe_path(&e.name)
+                    .ok()
+                    .flatten()
+                    .map(|p| (super::slash(&p.rel), e.usize))
+            })
+            .collect();
+        sink.check_space(names.iter().map(|(n, s)| (n.as_str(), *s)))?;
     }
     let mut idx = 0usize;
     loop {
         let cde = match cd {
             Some(cd) => {
                 let Some(e) = cd.get(idx) else { return Ok(()) };
+                // Not selected: skip without even reading its header (the gap
+                // is skipped before the next entry, possibly never downloaded).
+                if let Ok(Some(sp)) = safe_path(&e.name)
+                    && !sink.wants(&super::slash(&sp.rel))
+                {
+                    if !e.dir {
+                        sink.stats.skipped_selection += 1;
+                    }
+                    idx += 1;
+                    continue;
+                }
                 if e.offset < r.pos {
                     return Err(damaged("zip entries overlap"));
                 }

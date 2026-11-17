@@ -14,6 +14,7 @@ use crate::download::{Overwrite, STATE_DIR, human};
 use crate::error::{Error, ErrorKind, Result};
 use crate::pool::{AlignedBuf, BufferPool};
 use crate::progress::Progress;
+use crate::route::{Place, Router};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -72,12 +73,23 @@ pub struct SinkStats {
     pub skipped_existing: u64,
     /// Files a previous run of this job already finished.
     pub skipped_resumed: u64,
-    /// Every file now in place: (relative path, size).
+    /// Files not selected (`--include` / `--exclude`).
+    pub skipped_selection: u64,
+    /// Every file now in place: (full destination path, size).
     pub entries: Vec<(PathBuf, u64)>,
+    /// Directory junctions created (link, target).
+    pub links: Vec<(PathBuf, PathBuf)>,
+    /// Non-fatal problems (e.g. a junction that couldn't be created).
+    pub warnings: Vec<String>,
+}
+
+fn slash(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
 }
 
 pub struct OutputSink<'a> {
     root: PathBuf,
+    router: Router,
     overwrite: Overwrite,
     control: &'a Control,
     progress: &'a Progress,
@@ -109,7 +121,7 @@ impl<'a> OutputSink<'a> {
     /// exists, files listed there (and still present with the right size)
     /// are skipped instead of rewritten.
     pub fn new(
-        root: &Path,
+        router: Router,
         overwrite: Overwrite,
         writers: usize,
         log_path: Option<PathBuf>,
@@ -118,6 +130,8 @@ impl<'a> OutputSink<'a> {
         progress: &'a Progress,
     ) -> Result<Self> {
         let writers = writers.clamp(1, 16);
+        let root = router.dest.clone();
+        let root = root.as_path();
         let created_root = !root.exists();
         fs::create_dir_all(root).map_err(|e| {
             Error::disk(format!("Couldn't create destination {}", root.display()), e)
@@ -201,6 +215,7 @@ impl<'a> OutputSink<'a> {
         known_dirs.insert(root.to_path_buf());
         Ok(Self {
             root: root.to_path_buf(),
+            router,
             overwrite,
             control,
             progress,
@@ -275,8 +290,22 @@ impl<'a> OutputSink<'a> {
         Ok(())
     }
 
-    fn check_collision(&mut self, key: &str, rel: &Path) -> Result<()> {
-        if key == STATE_DIR || key.starts_with(&format!("{STATE_DIR}/")) {
+    /// Is this archive path selected for installation?
+    pub fn wants(&self, archive_path: &str) -> bool {
+        self.router.select.wants(archive_path)
+    }
+
+    pub fn router(&self) -> &Router {
+        &self.router
+    }
+
+    /// `key`: the archive path, case-folded. `full`: where it lands. Two
+    /// entries that land on the same Windows path are an error.
+    fn check_collision(&mut self, key: &str, rel: &Path, full: &Path) -> Result<()> {
+        if key == STATE_DIR
+            || key.starts_with(&format!("{STATE_DIR}/"))
+            || full.starts_with(self.root.join(STATE_DIR))
+        {
             return Err(Error::new(
                 ErrorKind::Integrity,
                 format!(
@@ -285,25 +314,29 @@ impl<'a> OutputSink<'a> {
                 ),
             ));
         }
-        match self.keys.get(key) {
+        let dkey = full.to_string_lossy().to_lowercase();
+        match self.keys.get(&dkey) {
             Some(prev) if prev != rel => Err(Error::new(
                 ErrorKind::Exists,
                 format!(
-                    "The archive contains both \"{}\" and \"{}\". Windows treats them as the same name",
+                    "The archive entries \"{}\" and \"{}\" would both be written to {} (Windows names are case-insensitive)",
                     prev.display(),
-                    rel.display()
+                    rel.display(),
+                    full.display()
                 ),
             )),
             _ => {
-                self.keys.insert(key.to_string(), rel.to_path_buf());
+                self.keys.insert(dkey, rel.to_path_buf());
                 Ok(())
             }
         }
     }
 
     pub fn mkdir(&mut self, rel: &Path, key: &str) -> Result<()> {
-        self.check_collision(key, rel)?;
-        let full = self.root.join(rel);
+        let Some(full) = self.router.place(&slash(rel)).full() else {
+            return Ok(()); // not selected
+        };
+        self.check_collision(key, rel, &full)?;
         if full.is_file() {
             return Err(Error::new(
                 ErrorKind::Exists,
@@ -329,8 +362,25 @@ impl<'a> OutputSink<'a> {
     ) -> Result<bool> {
         self.check_err()?;
         debug_assert!(self.cur.is_none(), "begin_file while a file is open");
-        self.check_collision(key, rel)?;
-        let full = self.root.join(rel);
+        let full = match self.router.place(&slash(rel)) {
+            Place::Skip => {
+                self.stats.skipped_selection += 1;
+                self.cur = Some(Cur {
+                    id: u64::MAX,
+                    w: 0,
+                    buf: None,
+                    fill: 0,
+                    written: 0,
+                    key: key.to_string(),
+                    rel: rel.to_path_buf(),
+                    mtime,
+                    discard: true,
+                });
+                return Ok(false);
+            }
+            p => p.full().unwrap(),
+        };
+        self.check_collision(key, rel, &full)?;
         if let Some(parent) = full.parent() {
             let parent = parent.to_path_buf();
             self.ensure_dir(&parent)?;
@@ -356,7 +406,7 @@ impl<'a> OutputSink<'a> {
             {
                 // Finished by an earlier run of this job.
                 self.stats.skipped_resumed += 1;
-                self.stats.entries.push((rel.to_path_buf(), s));
+                self.stats.entries.push((full.clone(), s));
                 self.created.push(full.clone());
                 self.created_set.insert(full.clone());
                 discard = true;
@@ -416,7 +466,7 @@ impl<'a> OutputSink<'a> {
             buf: None,
             fill: 0,
             written: 0,
-            key: key.to_string(),
+            key: full.to_string_lossy().into_owned(),
             rel: rel.to_path_buf(),
             mtime,
             discard,
@@ -502,10 +552,11 @@ impl<'a> OutputSink<'a> {
             )?;
             self.stats.files += 1;
             self.stats.bytes += cur.written;
-            self.stats.entries.push((cur.rel, cur.written));
+            self.stats
+                .entries
+                .push((PathBuf::from(&cur.key), cur.written));
             self.progress.extracted_files.fetch_add(1, Relaxed);
         }
-        let _ = cur.key;
         self.check_err()?;
         Ok(cur.written)
     }
@@ -551,6 +602,7 @@ impl<'a> OutputSink<'a> {
             fs::rename(&tmp, &fin)
                 .map_err(|e| Error::disk(format!("Couldn't replace {}", fin.display()), e))?;
         }
+        self.make_links();
         *self.shared.log.lock().unwrap() = None;
         if let Some(lp) = &self.log_path {
             let _ = fs::remove_file(lp);
@@ -584,7 +636,9 @@ impl<'a> OutputSink<'a> {
             let _ = fs::remove_file(f);
         }
         for (_, (rel, _)) in self.prev_done.drain() {
-            let _ = fs::remove_file(self.root.join(rel));
+            if let Some(full) = self.router.place(&slash(&rel)).full() {
+                let _ = fs::remove_file(full);
+            }
         }
         *self.shared.log.lock().unwrap() = None;
         if let Some(lp) = &self.log_path {
@@ -603,22 +657,60 @@ impl<'a> OutputSink<'a> {
         }
     }
 
-    /// Bytes still needed vs free space, before writing anything.
-    pub fn check_space(&self, needed: u64) -> Result<()> {
-        if let Ok(free) = rivet_platform::storage::free_space(&self.root)
-            && free < needed
-        {
-            return Err(Error::new(
-                ErrorKind::DiskFull,
-                format!(
-                    "Not enough space in {}: extracting needs {}, only {} free",
-                    self.root.display(),
-                    human(needed),
-                    human(free)
-                ),
-            ));
+    /// Before writing anything: will each drive have room for what is routed
+    /// to it? `entries`: (archive path, size) of every file.
+    pub fn check_space<'e>(&self, entries: impl Iterator<Item = (&'e str, u64)>) -> Result<()> {
+        for v in crate::route::layout::volumes(&self.router, entries) {
+            if let Some(free) = v.free
+                && free < v.bytes
+            {
+                return Err(Error::new(
+                    ErrorKind::DiskFull,
+                    format!(
+                        "Not enough space on {}: this install puts {} there, only {} free. Free some space or route files elsewhere",
+                        v.root.display(),
+                        human(v.bytes),
+                        human(free)
+                    ),
+                ));
+            }
         }
         Ok(())
+    }
+
+    /// `--link`: junctions in the destination for whole-folder rules, so the
+    /// application still sees one folder. Failures are warnings.
+    fn make_links(&mut self) {
+        for (link, target) in self.router.links() {
+            if !target.is_dir() {
+                continue; // nothing was routed there
+            }
+            if link.exists() {
+                let empty = fs::read_dir(&link)
+                    .map(|mut d| d.next().is_none())
+                    .unwrap_or(false);
+                if !(empty && fs::remove_dir(&link).is_ok()) {
+                    self.stats.warnings.push(format!(
+                        "didn't link {} -> {}: {} already exists and isn't empty",
+                        link.display(),
+                        target.display(),
+                        link.display()
+                    ));
+                    continue;
+                }
+            }
+            if let Some(parent) = link.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            match rivet_platform::fs::create_junction(&link, &target) {
+                Ok(()) => self.stats.links.push((link, target)),
+                Err(e) => self.stats.warnings.push(format!(
+                    "couldn't link {} -> {}: {e}",
+                    link.display(),
+                    target.display()
+                )),
+            }
+        }
     }
 }
 

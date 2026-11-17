@@ -64,6 +64,15 @@ impl Error {
                 ),
                 e,
             )
+        } else if e.kind() == io::ErrorKind::PermissionDenied {
+            Error::io(
+                ErrorKind::Disk,
+                format!(
+                    "{}: access denied. This location probably needs administrator rights; run from an elevated prompt, or choose a folder you own",
+                    what.into()
+                ),
+                e,
+            )
         } else {
             Error::io(ErrorKind::Disk, what, e)
         }
@@ -83,5 +92,21 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.source.as_ref().map(|e| e as _)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disk_error_messages_say_what_to_do() {
+        let e = Error::disk(
+            "Couldn't create folder X",
+            io::Error::from(io::ErrorKind::PermissionDenied),
+        );
+        assert!(e.message.contains("administrator"), "{e}");
+        let e = Error::disk("Writing Y failed", io::Error::from_raw_os_error(112));
+        assert_eq!(e.kind, ErrorKind::DiskFull);
     }
 }

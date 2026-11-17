@@ -28,6 +28,12 @@ OPTIONS:
     -x, --extract              Extract the download (default for .zip .tar.* .tgz .7z ...)
         --no-extract           Save archives as files instead of extracting
         --keep-archive         When extracting, also keep the archive file
+    -r, --route \"PATS -> DIR\"  Send matching files elsewhere, e.g. \"*.pak;*.bik -> E:\\Data\"
+                               (repeatable, first match wins; \"dir/**\" strips \"dir\")
+    -i, --include <PATS>       Install only matching files (\"bin/**;*.dll\"; repeatable)
+    -e, --exclude <PATS>       Don't install matching files (repeatable)
+        --link                 Junction in --dest for each \"dir/**\" route (one folder view)
+    -l, --list                 Show where every file would go (implies --dry-run)
         --window <MIB>         Streaming extraction read-ahead (RAM) [default: 16]
         --sha256 <HEX>         Verify SHA-256 while downloading
         --blake3 <HEX>         Verify BLAKE3 while downloading
@@ -83,6 +89,7 @@ fn looks_like_archive(name: &str) -> bool {
 
 struct Args {
     spec: DownloadSpec,
+    list: bool,
     extract: ExtractMode,
     dry_run: bool,
     silent: bool,
@@ -97,6 +104,8 @@ fn parse_args() -> Result<Option<Args>, String> {
     let mut spec = DownloadSpec::new("", "");
     let (mut dry_run, mut silent, mut stats) = (false, false, false);
     let mut extract = ExtractMode::Auto;
+    let (mut routes, mut includes, mut excludes) = (Vec::new(), Vec::new(), Vec::new());
+    let mut list = false;
     let mut expected: Option<Expected> = None;
     fn val(p: &mut lexopt::Parser) -> Result<String, String> {
         p.value()
@@ -142,6 +151,14 @@ fn parse_args() -> Result<Option<Args>, String> {
             Long("no-extract") => extract = ExtractMode::No,
             Long("keep-archive") => spec.keep_archive = true,
             Long("window") => spec.stream_window = n::<u64>(&mut p, "--window")? << 20,
+            Short('r') | Long("route") => routes.push(val(&mut p)?),
+            Short('i') | Long("include") => includes.push(val(&mut p)?),
+            Short('e') | Long("exclude") => excludes.push(val(&mut p)?),
+            Long("link") => spec.link = true,
+            Short('l') | Long("list") => {
+                list = true;
+                dry_run = true;
+            }
             Long(a @ ("sha256" | "blake3" | "crc32")) => {
                 let algo = match a {
                     "sha256" => HashAlgo::Sha256,
@@ -188,6 +205,21 @@ fn parse_args() -> Result<Option<Args>, String> {
     spec.url = url;
     spec.dest_dir = dest.unwrap_or_else(|| PathBuf::from("."));
     spec.expected = expected;
+    let dest_abs = std::path::absolute(&spec.dest_dir).unwrap_or_else(|_| spec.dest_dir.clone());
+    for r in &routes {
+        spec.rules
+            .push(rivet_core::route::Rule::parse(r, &dest_abs)?);
+    }
+    for i in &includes {
+        spec.select
+            .include
+            .extend(rivet_core::route::glob::parse_list(i)?);
+    }
+    for e in &excludes {
+        spec.select
+            .exclude
+            .extend(rivet_core::route::glob::parse_list(e)?);
+    }
     if spec.buffer_size == 0 || spec.buffers < 2 {
         return Err("--buffers must be at least 2 and --buffer-size at least 4".into());
     }
@@ -209,8 +241,18 @@ fn parse_args() -> Result<Option<Args>, String> {
         ExtractMode::No => false,
         ExtractMode::Auto => looks_like_archive(&name_hint),
     };
+    let routed = !spec.rules.is_empty() || !spec.select.is_all() || spec.link;
+    if routed && extract == ExtractMode::No {
+        return Err(
+            "--route, --include, --exclude and --link need extraction (drop --no-extract)".into(),
+        );
+    }
+    if routed {
+        spec.extract = true;
+    }
     Ok(Some(Args {
         spec,
+        list,
         extract,
         dry_run,
         silent,
@@ -379,23 +421,6 @@ fn main() -> ExitCode {
         lock: Mutex::new(0),
     };
 
-    if args.dry_run {
-        return match download::plan(&args.spec, &control) {
-            Ok(p) => {
-                print_plan(&p, args.spec.overwrite);
-                if p.fits() == Some(false) {
-                    ExitCode::from(4)
-                } else {
-                    ExitCode::SUCCESS
-                }
-            }
-            Err(e) => {
-                eprintln!("error: {e}");
-                ExitCode::from(exit_code(e.kind))
-            }
-        };
-    }
-
     // A local archive instead of a link: extract it.
     let is_url = {
         let l = args.spec.url.to_ascii_lowercase();
@@ -411,13 +436,29 @@ fn main() -> ExitCode {
             );
             return ExitCode::from(2);
         }
-        out.line(&format!("Extracting {}", args.spec.url));
         let opts = rivet_core::extract::ExtractOptions {
             overwrite: args.spec.overwrite,
             writers: args.spec.extract_writers,
             log_path: None,
             tag: None,
+            rules: args.spec.rules.clone(),
+            select: args.spec.select.clone(),
+            link: args.spec.link,
         };
+        if args.dry_run {
+            return match rivet_core::extract::list_file(std::path::Path::new(&args.spec.url)) {
+                Ok(entries) => {
+                    println!("Plan (dry run: nothing was written)");
+                    println!("  Archive     {}", args.spec.url);
+                    print_layout(&args.spec, &entries, args.list)
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::from(exit_code(e.kind))
+                }
+            };
+        }
+        out.line(&format!("Extracting {}", args.spec.url));
         let r = std::thread::scope(|s| {
             if !args.silent {
                 s.spawn(|| progress_loop(&progress, &done, &out));
@@ -447,6 +488,32 @@ fn main() -> ExitCode {
         };
         print_stats(args.stats, t0);
         return code;
+    }
+
+    if args.dry_run {
+        return match download::plan(&args.spec, &control) {
+            Ok(p) => {
+                print_plan(&p, args.spec.overwrite);
+                let mut code = if p.fits() == Some(false) {
+                    ExitCode::from(4)
+                } else {
+                    ExitCode::SUCCESS
+                };
+                if args.spec.extract {
+                    match &p.entries {
+                        Some(entries) => code = print_layout(&args.spec, entries, args.list),
+                        None => println!(
+                            "  Layout      shown after download starts (the file list of this archive type isn't available up front)"
+                        ),
+                    }
+                }
+                code
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::from(exit_code(e.kind))
+            }
+        };
     }
 
     out.line(&format!("Source: {}", args.spec.url));
@@ -559,6 +626,83 @@ fn main() -> ExitCode {
     code
 }
 
+/// Dry run: what goes where, per target and per drive. Exit 4 if a drive
+/// lacks space.
+fn print_layout(
+    spec: &DownloadSpec,
+    entries: &[rivet_core::extract::EntryInfo],
+    list: bool,
+) -> ExitCode {
+    let router = rivet_core::route::Router {
+        dest: std::path::absolute(&spec.dest_dir).unwrap_or_else(|_| spec.dest_dir.clone()),
+        rules: spec.rules.clone(),
+        select: spec.select.clone(),
+        link: spec.link,
+    };
+    let l = rivet_core::route::layout::layout(&router, entries);
+    println!(
+        "Layout ({} files in the archive)",
+        entries.iter().filter(|e| !e.dir).count()
+    );
+    for t in &l.targets {
+        println!(
+            "  {:<44} {:>6} files {:>10}{}{}{}",
+            t.root.display(),
+            t.files,
+            human(t.bytes),
+            match &t.rule {
+                Some(r) => format!("   [{r}]"),
+                None => "   [default]".to_string(),
+            },
+            match &t.link {
+                Some(lk) => format!("  linked at {}", lk.display()),
+                None => String::new(),
+            },
+            if t.needs_admin {
+                "  (needs administrator rights)"
+            } else {
+                ""
+            }
+        );
+    }
+    if l.skipped_files > 0 {
+        println!(
+            "  not selected: {} files, {}",
+            l.skipped_files,
+            human(l.skipped_bytes)
+        );
+    }
+    let mut ok = true;
+    for v in &l.volumes {
+        let fits = v.fits();
+        ok &= fits;
+        println!(
+            "  drive {:<10} needs {:>10}, {} free{}",
+            v.root.display(),
+            human(v.bytes),
+            v.free.map(human).unwrap_or("?".into()),
+            if fits { "" } else { "   NOT ENOUGH SPACE" }
+        );
+    }
+    for r in router.unlinkable_rules() {
+        println!("  note: --link only applies to \"dir/**\" routes; \"{r}\" won't be linked");
+    }
+    if list {
+        println!("Files");
+        for (path, to, size) in &l.placements {
+            match to {
+                Some(p) => println!("  {path}  ->  {}  ({})", p.display(), human(*size)),
+                None => println!("  {path}  (not selected)"),
+            }
+        }
+    }
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(4)
+    }
+}
+
 fn print_stats(on: bool, t0: Instant) {
     if on {
         let m = rivet_platform::process::memory_stats();
@@ -587,6 +731,9 @@ fn print_extract_report(
     if s.skipped_existing > 0 {
         extra.push(format!("{} existing files left alone", s.skipped_existing));
     }
+    if s.skipped_selection > 0 {
+        extra.push(format!("{} not selected", s.skipped_selection));
+    }
     println!(
         "Extracted {} files and {} folders ({}) from {} into {} in {:.2}s{}",
         s.files,
@@ -601,7 +748,10 @@ fn print_extract_report(
             format!(" ({})", extra.join(", "))
         }
     );
-    for w in rep.warnings.iter().take(10) {
+    for (link, target) in &s.links {
+        println!("  linked {} -> {}", link.display(), target.display());
+    }
+    for w in rep.warnings.iter().chain(s.warnings.iter()).take(10) {
         println!("  warning: {w}");
     }
     if rep.warnings.len() > 10 {

@@ -471,6 +471,66 @@ Known limits and trade-offs:
   much decoder RAM, beyond the 64 MB active budget, because the format
   requires it.
 
+## 5d. Milestone (d): routing rules and component picker (built)
+
+* **Globs** (`route/glob.rs`):
+  - case-insensitive, with `*`, `**`, `?` and `[a-z]` / `[!...]`;
+  - no `/` means a name match at any depth, a pattern with `/` is anchored,
+    and a trailing `/` means the folder and its contents;
+  - a match on a folder covers everything inside it;
+  - `..` is refused.
+* **Rules** (`route/mod.rs`): `PATTERNS -> TARGET`, first match wins, and
+  unmatched entries go to `--dest`. The matching pattern's literal leading
+  folders are stripped (`assets/**` puts `assets/x` at `TARGET\x`). Name
+  patterns keep the whole relative path. Relative targets resolve against
+  `--dest`.
+* **Picker:** `Selection { include, exclude }`. A file is installed if it
+  matches some include (or none are given) and no exclude.
+* **Sink integration:** every entry goes through `Router::place()`.
+  - Collisions are checked on the final Windows path, so two entries routed
+    onto one file is an error.
+  - Rollback covers every target folder, including folders it created.
+  - The resume log stays keyed by archive path and is re-routed on rollback.
+  - The install report lists full destination paths.
+* **Links:** `--link` creates NTFS directory junctions
+  (`FSCTL_SET_REPARSE_POINT`, mount-point tag) for `dir/**` / `dir/` rules
+  after a successful commit. They need no admin rights and work across local
+  volumes, but not to network shares. An existing empty folder is replaced;
+  a non-empty one gives a warning. File-level rules can't be linked (that
+  would need per-file symlinks, which require privileges); `--link` says so.
+* **Per-drive space:** placements are grouped by volume root
+  (`GetVolumePathNameW`) and checked against free space before anything is
+  written, whenever sizes are known (zip index, 7z header). The dry run
+  shows the same numbers.
+* **Preview:** entries are listed without extracting:
+  - local zip: central directory;
+  - local 7z: header;
+  - local tar family: a header scan, decompressing as needed;
+  - remote zip: central directory via range requests.
+
+  `--dry-run` prints targets, junctions, excluded files and drives; `--list`
+  prints every file → destination.
+* **Not downloading excluded entries:** for a zip with a known index on a
+  range-capable server, the byte spans of unselected entries are marked done
+  and the segmented engine never requests them. The first request becomes a
+  1-byte probe, so no open-ended stream is started. Readers implement
+  `Source::skip_forward`: the reassembler jumps (dropping any straddling
+  data), the follow reader just moves its position, and other readers read
+  and discard. Skipping is disabled when a whole-archive hash is requested,
+  because every byte is needed.
+
+Known limits and trade-offs:
+* Administrator-only targets (e.g. under Program Files) are flagged in the
+  preview. Writing there fails with a clear "needs administrator rights"
+  error. The elevated helper (approved design 0.4) arrives with the polish
+  milestone.
+* Routing for streamed tar.* can't be previewed for remote archives (no
+  index). Its layout shows once extraction starts.
+* No presets yet (saving routes and picks as JSON/TOML is milestone (h)),
+  and no in-archive manifest.
+* The checkbox tree UI is milestone (g); the CLI uses `--include` /
+  `--exclude`.
+
 ## 6. Build environment
 * Rust stable, `x86_64-pc-windows-msvc` target, with Visual Studio 2022 Build
   Tools (C++ x64 workload) for the linker and the C parts of the hash crates.

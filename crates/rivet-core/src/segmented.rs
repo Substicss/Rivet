@@ -659,7 +659,7 @@ fn probe<'a>(job: &Job<'a>, url: &str, total: u64) -> std::result::Result<Mirror
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run<'a>(
     job: &Job<'a>,
-    first: Link<'a>,
+    first: Option<Link<'a>>,
     acc: &Accepted,
     to_writer: &Sender<Msg>,
     pool: &BufferPool,
@@ -702,7 +702,7 @@ pub(crate) fn run<'a>(
         .map(|(i, (a, b))| Seg {
             pos: a,
             end: b,
-            owner: (i == 0).then_some(0),
+            owner: (i == 0 && first.is_some()).then_some(0),
         })
         .collect();
     let ctx = Ctx {
@@ -735,7 +735,7 @@ pub(crate) fn run<'a>(
                 .spawn_scoped(s, move || ctx.worker(wid, init))
                 .expect("spawn connection thread");
         };
-        spawn(0, Some((first, 0)));
+        spawn(0, first.map(|l| (l, 0)));
 
         let mut ramp = ctx.target.load(SeqCst) < max_conns;
         let mut limit_reported = false;

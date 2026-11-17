@@ -87,10 +87,22 @@ impl<'a> Reassembler<'a> {
         }
     }
 
+    /// Make the buffer holding byte `next` current (dropping any that lie
+    /// wholly before it, e.g. after a skip).
     fn take_pending(&mut self) -> bool {
-        if let Some((buf, len)) = self.pending.remove(&self.next) {
-            self.cur = Some((buf, len, 0));
-            return true;
+        while let Some((&off, &(_, len))) = self.pending.first_key_value() {
+            let end = off + len as u64;
+            if end <= self.next {
+                let (_, (b, _)) = self.pending.pop_first().unwrap();
+                self.pool.put(b);
+                continue;
+            }
+            if off <= self.next {
+                let (_, (b, len)) = self.pending.pop_first().unwrap();
+                self.cur = Some((b, len, (self.next - off) as usize));
+                return true;
+            }
+            return false;
         }
         false
     }
@@ -112,12 +124,14 @@ impl BufRead for Reassembler<'_> {
             }
             match self.rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(Msg::Data { offset, len, buf }) => {
-                    if offset == self.next {
-                        self.cur = Some((buf, len, 0));
-                    } else if offset > self.next {
+                    let end = offset + len as u64;
+                    if offset > self.next {
                         self.pending.insert(offset, (buf, len));
+                    } else if end > self.next {
+                        // Starts at (or straddles, after a skip) the next byte.
+                        self.cur = Some((buf, len, (self.next - offset) as usize));
                     } else {
-                        self.pool.put(buf); // already delivered (can't happen normally)
+                        self.pool.put(buf); // wholly skipped
                     }
                 }
                 Ok(Msg::Reset) => {
@@ -157,6 +171,42 @@ impl BufRead for Reassembler<'_> {
         *pos += n;
         self.next += n as u64;
         self.progress.consumed.store(self.next, Relaxed);
+    }
+}
+
+impl crate::extract::Source for Reassembler<'_> {
+    /// Jump forward: bytes in the skipped range are dropped on arrival (or
+    /// were never requested). While hashing the whole archive, every byte
+    /// must pass through, so skipping reads instead.
+    fn skip_forward(&mut self, n: u64) -> io::Result<()> {
+        if self.hasher.is_some() {
+            return crate::extract::discard(self, n);
+        }
+        let target = self.next + n;
+        if let Some((buf, len, pos)) = self.cur.take() {
+            let rem = (len - pos) as u64;
+            if rem > n {
+                self.cur = Some((buf, len, pos + n as usize));
+            } else {
+                self.pool.put(buf);
+            }
+        }
+        self.next = target;
+        self.progress.consumed.store(self.next, Relaxed);
+        Ok(())
+    }
+
+    fn skip_to_end(&mut self) -> io::Result<()> {
+        match self.total {
+            Some(t) if self.hasher.is_none() => self.skip_forward(t.saturating_sub(self.next)),
+            _ => loop {
+                let n = self.fill_buf()?.len();
+                if n == 0 {
+                    return Ok(());
+                }
+                self.consume(n);
+            },
+        }
     }
 }
 
@@ -266,6 +316,21 @@ impl BufRead for FollowReader<'_> {
         self.start += n;
         self.pos += n as u64;
         self.progress.consumed.store(self.pos, Relaxed);
+    }
+}
+
+impl crate::extract::Source for FollowReader<'_> {
+    fn skip_forward(&mut self, n: u64) -> io::Result<()> {
+        let buffered = (self.end - self.start) as u64;
+        if n <= buffered {
+            self.start += n as usize;
+        } else {
+            self.start = 0;
+            self.end = 0;
+        }
+        self.pos += n;
+        self.progress.consumed.store(self.pos, Relaxed);
+        Ok(())
     }
 }
 

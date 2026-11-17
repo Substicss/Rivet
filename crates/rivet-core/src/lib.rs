@@ -11,6 +11,7 @@ pub mod names;
 pub mod pool;
 pub mod progress;
 pub mod rangeset;
+pub mod route;
 mod segmented;
 pub mod state;
 mod stream;

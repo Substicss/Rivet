@@ -8,13 +8,16 @@
 //! handled separately.
 
 pub mod cp437;
+pub mod list;
 pub mod out;
 pub mod path;
 pub mod sevenz;
 mod tar;
 mod zip;
 
-pub use zip::{CdEntry, read_central_directory};
+pub use crate::route::layout::EntryInfo;
+pub use list::{from_central_directory, list_file};
+pub use zip::{CdEntry, read_central_directory, read_central_directory_at};
 
 use crate::control::{Control, StopReason};
 use crate::download::Overwrite;
@@ -68,6 +71,27 @@ pub struct ExtractOptions {
     /// Identifies the archive version (size + ETag). A log written for a
     /// different version is not trusted for skipping.
     pub tag: Option<String>,
+    /// Routing rules (`--route`), in order; first match wins.
+    pub rules: Vec<crate::route::Rule>,
+    /// Component picker (`--include` / `--exclude`).
+    pub select: crate::route::Selection,
+    /// Junctions for whole-folder rules (`--link`).
+    pub link: bool,
+}
+
+impl ExtractOptions {
+    pub fn router(&self, dest: &Path) -> crate::route::Router {
+        crate::route::Router {
+            dest: dest.to_path_buf(),
+            rules: self.rules.clone(),
+            select: self.select.clone(),
+            link: self.link,
+        }
+    }
+}
+
+pub fn slash(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
 }
 
 impl Default for ExtractOptions {
@@ -77,6 +101,9 @@ impl Default for ExtractOptions {
             writers: 4,
             log_path: None,
             tag: None,
+            rules: Vec::new(),
+            select: Default::default(),
+            link: false,
         }
     }
 }
@@ -89,15 +116,109 @@ pub struct ExtractReport {
     pub warnings: Vec<String>,
 }
 
+/// Read and discard `n` bytes.
+pub(crate) fn discard<R: BufRead + ?Sized>(r: &mut R, mut n: u64) -> io::Result<()> {
+    while n > 0 {
+        let avail = r.fill_buf()?.len();
+        if avail == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the archive ends early",
+            ));
+        }
+        let k = (avail as u64).min(n) as usize;
+        r.consume(k);
+        n -= k as u64;
+    }
+    Ok(())
+}
+
+/// An in-order byte source that may be able to skip forward without reading
+/// (e.g. the download reassembler jumps over ranges it never fetched).
+pub trait Source: BufRead {
+    fn skip_forward(&mut self, n: u64) -> io::Result<()> {
+        discard(self, n)
+    }
+    /// Consume everything that is left.
+    fn skip_to_end(&mut self) -> io::Result<()> {
+        loop {
+            let n = self.fill_buf()?.len();
+            if n == 0 {
+                return Ok(());
+            }
+            self.consume(n);
+        }
+    }
+}
+
+impl<R: Read> Source for BufReader<R> {}
+impl<T: AsRef<[u8]>> Source for Cursor<T> {}
+
+/// The first bytes of a stream (already read for format detection) followed
+/// by the rest of it.
+pub(crate) struct Peeked<'a> {
+    pub head: Vec<u8>,
+    pub pos: usize,
+    pub inner: &'a mut dyn Source,
+}
+
+impl Read for Peeked<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let n = {
+            let b = self.fill_buf()?;
+            let n = b.len().min(out.len());
+            out[..n].copy_from_slice(&b[..n]);
+            n
+        };
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl BufRead for Peeked<'_> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.pos < self.head.len() {
+            return Ok(&self.head[self.pos..]);
+        }
+        self.inner.fill_buf()
+    }
+    fn consume(&mut self, n: usize) {
+        if self.pos < self.head.len() {
+            self.pos += n;
+        } else {
+            self.inner.consume(n);
+        }
+    }
+}
+
+impl Source for Peeked<'_> {
+    fn skip_forward(&mut self, n: u64) -> io::Result<()> {
+        let h = ((self.head.len() - self.pos) as u64).min(n);
+        self.pos += h as usize;
+        self.inner.skip_forward(n - h)
+    }
+    fn skip_to_end(&mut self) -> io::Result<()> {
+        self.pos = self.head.len();
+        self.inner.skip_to_end()
+    }
+}
+
 /// Counts bytes consumed, so zip offsets can be checked against the stream.
 pub(crate) struct Counted<'r> {
-    inner: &'r mut dyn BufRead,
+    inner: &'r mut dyn Source,
     pub pos: u64,
 }
 
 impl<'r> Counted<'r> {
-    pub fn new(inner: &'r mut dyn BufRead) -> Self {
+    pub fn new(inner: &'r mut dyn Source) -> Self {
         Self { inner, pos: 0 }
+    }
+
+    /// Skip `n` bytes (without reading them if the source can).
+    pub fn skip(&mut self, n: u64) -> Result<()> {
+        self.inner.skip_forward(n).map_err(io_err)?;
+        self.pos += n;
+        Ok(())
     }
 }
 
@@ -166,14 +287,8 @@ fn take_head(r: &mut dyn BufRead, n: usize) -> io::Result<Vec<u8>> {
     Ok(head)
 }
 
-fn drain(r: &mut dyn BufRead) -> Result<()> {
-    loop {
-        let n = r.fill_buf().map_err(io_err)?.len();
-        if n == 0 {
-            return Ok(());
-        }
-        r.consume(n);
-    }
+fn drain(r: &mut Counted) -> Result<()> {
+    r.inner.skip_to_end().map_err(io_err)
 }
 
 /// Extract everything readable from `input` into `dest`.
@@ -187,7 +302,7 @@ fn drain(r: &mut dyn BufRead) -> Result<()> {
 /// an error there rolls everything back.
 #[allow(clippy::too_many_arguments)]
 pub fn extract_from(
-    input: &mut dyn BufRead,
+    input: &mut dyn Source,
     name_hint: &str,
     cd: Option<&[CdEntry]>,
     dest: &Path,
@@ -198,7 +313,7 @@ pub fn extract_from(
 ) -> Result<ExtractReport> {
     progress.set_stage(Stage::Extracting);
     let mut sink = OutputSink::new(
-        dest,
+        opts.router(dest),
         opts.overwrite,
         opts.writers,
         opts.log_path.clone(),
@@ -242,7 +357,7 @@ pub fn extract_from(
 }
 
 fn run(
-    input: &mut dyn BufRead,
+    input: &mut dyn Source,
     name_hint: &str,
     cd: Option<&[CdEntry]>,
     sink: &mut OutputSink,
@@ -256,8 +371,12 @@ fn run(
     } else {
         sniff(&head)
     };
-    let mut chained = Cursor::new(head).chain(input);
-    let mut c = Counted::new(&mut chained);
+    let mut peeked = Peeked {
+        head,
+        pos: 0,
+        inner: input,
+    };
+    let mut c = Counted::new(&mut peeked);
     let desc = match format {
         Format::Zip => {
             zip::extract_zip(&mut c, cd, sink, warn)?;
@@ -315,8 +434,12 @@ fn unwrap_compressed(
     let mut br = BufReader::with_capacity(256 * 1024, dec);
     let head = take_head(&mut br, 512).map_err(io_err)?;
     let is_tar = sniff(&head) == Format::Tar;
-    let mut chained = Cursor::new(head).chain(&mut br);
-    let mut c = Counted::new(&mut chained);
+    let mut peeked = Peeked {
+        head,
+        pos: 0,
+        inner: &mut br,
+    };
+    let mut c = Counted::new(&mut peeked);
     if is_tar {
         tar::extract_tar(&mut c, sink, warn)?;
         drain(&mut c)?;
@@ -421,6 +544,8 @@ impl<R: BufRead> Read for ProgressBuf<'_, R> {
         Ok(n)
     }
 }
+
+impl<R: BufRead> Source for ProgressBuf<'_, R> {}
 
 impl<R: BufRead> BufRead for ProgressBuf<'_, R> {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {

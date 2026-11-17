@@ -7,7 +7,7 @@ use super::out::OutputSink;
 use super::path::safe_path;
 use super::{Counted, Warnings, damaged, io_err};
 use crate::error::{Error, ErrorKind, Result};
-use std::io::{BufRead, Read};
+use std::io::Read;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const BLOCK: usize = 512;
@@ -86,17 +86,8 @@ fn pad(size: u64) -> u64 {
     (BLOCK as u64 - size % BLOCK as u64) % BLOCK as u64
 }
 
-pub(super) fn skip(r: &mut dyn BufRead, mut n: u64) -> Result<()> {
-    while n > 0 {
-        let avail = r.fill_buf().map_err(io_err)?.len();
-        if avail == 0 {
-            return Err(damaged("the archive ends early"));
-        }
-        let k = (avail as u64).min(n) as usize;
-        r.consume(k);
-        n -= k as u64;
-    }
-    Ok(())
+pub(super) fn skip(r: &mut Counted, n: u64) -> Result<()> {
+    r.skip(n)
 }
 
 fn parse_pax(
@@ -263,6 +254,65 @@ pub(super) fn extract_tar(
             }
         }
     }
+}
+
+/// Read only the headers (skipping data) and list regular files and folders.
+pub(super) fn list(r: &mut Counted) -> Result<Vec<crate::route::layout::EntryInfo>> {
+    use crate::route::layout::EntryInfo;
+    let mut out = Vec::new();
+    let mut h = [0u8; BLOCK];
+    let (mut long_name, mut pax_path, mut pax_size) = (None, None, None);
+    let mut pax_mtime: Option<f64>;
+    while read_block(r, &mut h)? {
+        if h.iter().all(|&b| b == 0) {
+            break;
+        }
+        if !checksum_ok(&h) {
+            return Err(damaged("tar header checksum mismatch"));
+        }
+        let size = pax_size
+            .take()
+            .unwrap_or(octal(&h[124..136]).ok_or_else(|| damaged("invalid size in a tar header"))?);
+        let mut name = cstr(&h[0..100]);
+        if &h[257..262] == b"ustar" {
+            let prefix = cstr(&h[345..500]);
+            if !prefix.is_empty() {
+                name = format!("{prefix}/{name}");
+            }
+        }
+        if let Some(n) = long_name.take() {
+            name = n;
+        }
+        if let Some(p) = pax_path.take() {
+            name = p;
+        }
+        pax_mtime = None; // listing ignores timestamps
+        match h[156] {
+            b'L' => long_name = Some(cstr(&read_data(r, size)?)),
+            b'x' => {
+                let d = read_data(r, size)?;
+                parse_pax(&d, &mut pax_path, &mut pax_size, &mut pax_mtime);
+            }
+            b'K' | b'g' => {
+                read_data(r, size)?;
+            }
+            t => {
+                let is_dir = t == b'5' || (matches!(t, b'0' | 0 | b'7') && name.ends_with('/'));
+                let is_file = matches!(t, b'0' | 0 | b'7') && !is_dir;
+                if (is_dir || is_file)
+                    && let Ok(Some(sp)) = safe_path(&name)
+                {
+                    out.push(EntryInfo {
+                        path: super::slash(&sp.rel),
+                        size: if is_file { size } else { 0 },
+                        dir: is_dir,
+                    });
+                }
+                skip(r, size + pad(size))?;
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn clamp_time(t: SystemTime) -> SystemTime {

@@ -77,7 +77,7 @@ pub fn extract_7z(
 ) -> Result<ExtractReport> {
     progress.set_stage(Stage::Extracting);
     let mut sink = OutputSink::new(
-        dest,
+        opts.router(dest),
         opts.overwrite,
         opts.writers,
         opts.log_path.clone(),
@@ -91,8 +91,19 @@ pub fn extract_7z(
             .map_err(|e| Error::disk(format!("Couldn't open {}", archive.display()), e))?;
         let mut ar = ArchiveReader::new(BufReader::with_capacity(1 << 20, f), Password::empty())
             .map_err(seven_err)?;
-        let needed: u64 = ar.archive().files.iter().map(|e| e.size).sum();
-        sink.check_space(needed)?;
+        let names: Vec<(String, u64)> = ar
+            .archive()
+            .files
+            .iter()
+            .filter(|e| !e.is_directory)
+            .filter_map(|e| {
+                safe_path(&e.name)
+                    .ok()
+                    .flatten()
+                    .map(|p| (super::slash(&p.rel), e.size))
+            })
+            .collect();
+        sink.check_space(names.iter().map(|(n, s)| (n.as_str(), *s)))?;
         let mut failure: Option<Error> = None;
         let r = ar.for_each_entries(|e, r| match entry(e, r, &mut sink, &mut warn) {
             Ok(()) => Ok(true),

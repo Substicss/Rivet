@@ -7,16 +7,17 @@ with no temporary archive. It resumes after crashes and reboots and verifies
 everything as it goes. There is no browser engine and no runtime, just two
 small static executables.
 
-> **Status: milestone (c) of 8.** HTTP(S) downloads with resume, parallel
-> segments and mirrors, and streaming extraction of zip, tar, tar.gz/xz/zst,
-> .gz/.xz/.zst and 7z. Routing rules, resource limits, torrents and the GUI
-> follow in later milestones (see [DESIGN.md](DESIGN.md)).
+> **Status: milestone (d) of 8.** HTTP(S) downloads with resume, parallel
+> segments and mirrors; streaming extraction of zip, tar, tar.gz/xz/zst,
+> .gz/.xz/.zst and 7z; routing rules and a component picker. Resource
+> limits, torrents and the GUI follow in later milestones (see
+> [DESIGN.md](DESIGN.md)).
 
 ## Executables
 
 | file | what | size (lite, release) |
 |---|---|---|
-| `rivet-cli.exe` | console / silent / scripted use | about 1.4 MiB |
+| `rivet-cli.exe` | console / silent / scripted use | about 1.5 MiB |
 | `rivet.exe` | GUI (placeholder until milestone (g)) | about 0.2 MiB |
 
 Both are statically linked against the C runtime and depend only on Windows
@@ -45,6 +46,14 @@ rivet-cli C:\Downloads\package.7z --dest C:\Apps\Package
 ```
 
 ```bash
+rivet-cli https://example.com/game.zip --dest C:\Games\Game --route "assets/** -> D:\Fast\Game\assets" --route "*.pak -> E:\Bulk\Game" --link --dry-run
+```
+
+```bash
+rivet-cli https://example.com/sdk.zip --dest C:\SDK --include "bin/**;include/**" --exclude "*.pdb"
+```
+
+```bash
 rivet-cli https://example.com/big.iso --dest D:\Downloads --dry-run
 ```
 
@@ -67,6 +76,30 @@ rivet-cli https://example.com/big.iso --dest D:\Downloads --dry-run
   stops the download and removes everything extracted. Existing files follow
   `--overwrite`, and with `replace` the originals stay in place until the
   whole job has succeeded.
+* **Routing.** `--route "PATTERNS -> FOLDER"` sends matching files
+  elsewhere, for example `"*.exe;*.dll -> C:\Program Files\App"`. You can
+  give several routes, and the first match wins. Patterns are
+  case-insensitive globs (`*`, `**`, `?`, `[a-z]`). A pattern without `/`
+  matches a name at any depth, and matching a folder covers its contents.
+  The pattern's literal folder prefix is stripped: with
+  `assets/** -> D:\A`, the entry `assets/tex/a.png` lands at
+  `D:\A\tex\a.png`. Relative targets are relative to `--dest`. `--link`
+  creates a directory junction in `--dest` for each `dir/**` route, so the
+  application still sees one folder. Junctions work across local drives and
+  need no admin rights.
+* **Component picker.** `--include` and `--exclude` (`;`-separated,
+  repeatable) choose what gets installed. For zips on servers that support
+  byte ranges, excluded files **aren't downloaded at all**. Only the selected
+  entries' byte ranges are fetched, unless a whole-archive hash was
+  requested.
+* **Preview.** With extraction, `--dry-run` shows the layout: files and bytes
+  per target folder, junctions, excluded files, and each drive's
+  requirement against its free space (exit code 4 if one doesn't fit). It
+  also flags targets that probably need administrator rights. `--list` adds
+  where every single file goes. The preview works for local archives of
+  every format and for remote zips; for other remote formats the layout
+  appears once the download starts. The same per-drive check runs before
+  any file is written.
 * **Resuming an extraction.** Ctrl+C keeps the files finished so far. The
   next run skips them, as long as the archive on the server is unchanged
   (same size and ETag). The archive itself is downloaded again unless
@@ -135,7 +168,7 @@ sizes, and fails if either is over 3 MiB.
 cargo test --workspace
 ```
 
-This runs 127 tests, most against a local HTTP server that can drop
+This runs 150 tests, most against a local HTTP server that can drop
 connections, stall, throttle each connection, limit concurrent connections,
 redirect, return error statuses, and swap the file mid-download. Areas covered:
 
@@ -155,6 +188,10 @@ redirect, return error statuses, and swap the file mid-download. Areas covered:
 * extracting while downloading through a tiny window over parallel
   connections, stopping the download early on a damaged archive, resuming
   after a stop, a changed archive on resume, and wrong archive hashes
+* routing to several folders and drives, junctions, include/exclude
+  (local, streamed tar.gz, and remote zips where excluded entries are never
+  fetched), two entries routed onto one path, rollback across every target
+  folder, per-drive space checks, and the layout preview
 * a CLI test that force-kills `rivet-cli.exe` mid-download and checks the
   resume
 
