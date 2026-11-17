@@ -1,0 +1,720 @@
+//! Output side of extraction: a small pool of writer threads that create,
+//! fill and close files in parallel. Windows Defender scans on close, so
+//! many-small-file archives are dominated by `CloseHandle`, and parallel
+//! closes matter more than raw write speed.
+//!
+//! The sink also owns the policies: overwrite (fail/skip/replace), case-only
+//! collisions, resume (skip files a previous run finished), and rollback.
+//! Replacements are written to `<name>.rivet-new` and renamed over the
+//! original only when the whole job succeeds, so a failed or cancelled job
+//! leaves existing files untouched.
+
+use crate::control::Control;
+use crate::download::{Overwrite, STATE_DIR, human};
+use crate::error::{Error, ErrorKind, Result};
+use crate::pool::{AlignedBuf, BufferPool};
+use crate::progress::Progress;
+use crossbeam_channel::{Receiver, Sender, bounded};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::SystemTime;
+
+const CHUNK: usize = 256 * 1024;
+const PREALLOC_MIN: u64 = 1 << 20;
+pub const NEW_SUFFIX: &str = ".rivet-new";
+
+enum WMsg {
+    Open {
+        id: u64,
+        path: PathBuf,
+        prealloc: Option<u64>,
+    },
+    Data {
+        id: u64,
+        buf: AlignedBuf,
+        len: usize,
+    },
+    Close {
+        id: u64,
+        mtime: Option<SystemTime>,
+        log_line: String,
+    },
+}
+
+struct Shared {
+    err: Mutex<Option<(PathBuf, io::Error)>>,
+    log: Mutex<Option<File>>,
+}
+
+struct Cur {
+    id: u64,
+    w: usize,
+    buf: Option<AlignedBuf>,
+    fill: usize,
+    written: u64,
+    key: String,
+    rel: PathBuf,
+    mtime: Option<SystemTime>,
+    discard: bool,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct SinkStats {
+    pub files: u64,
+    pub dirs: u64,
+    pub bytes: u64,
+    /// Files left alone (overwrite policy `skip`).
+    pub skipped_existing: u64,
+    /// Files a previous run of this job already finished.
+    pub skipped_resumed: u64,
+    /// Every file now in place: (relative path, size).
+    pub entries: Vec<(PathBuf, u64)>,
+}
+
+pub struct OutputSink<'a> {
+    root: PathBuf,
+    overwrite: Overwrite,
+    control: &'a Control,
+    progress: &'a Progress,
+    pool: BufferPool,
+    txs: Vec<Sender<WMsg>>,
+    handles: Vec<JoinHandle<()>>,
+    shared: Arc<Shared>,
+    next_id: u64,
+    cur: Option<Cur>,
+    /// Files this job created (to delete on rollback).
+    created: Vec<PathBuf>,
+    created_set: HashSet<PathBuf>,
+    created_dirs: Vec<PathBuf>,
+    known_dirs: HashSet<PathBuf>,
+    replace: Vec<(PathBuf, PathBuf)>,
+    keys: HashMap<String, PathBuf>,
+    /// From the resume log: key -> size of files finished by an earlier run.
+    prev_done: HashMap<String, (PathBuf, u64)>,
+    log_path: Option<PathBuf>,
+    /// The resume log belongs to this archive version: finished files may be skipped.
+    trust_log: bool,
+    /// The destination folder itself was created by this job.
+    created_root: bool,
+    pub stats: SinkStats,
+}
+
+impl<'a> OutputSink<'a> {
+    /// `log_path`: append-only record of finished files, for resume. If it
+    /// exists, files listed there (and still present with the right size)
+    /// are skipped instead of rewritten.
+    pub fn new(
+        root: &Path,
+        overwrite: Overwrite,
+        writers: usize,
+        log_path: Option<PathBuf>,
+        tag: Option<String>,
+        control: &'a Control,
+        progress: &'a Progress,
+    ) -> Result<Self> {
+        let writers = writers.clamp(1, 16);
+        let created_root = !root.exists();
+        fs::create_dir_all(root).map_err(|e| {
+            Error::disk(format!("Couldn't create destination {}", root.display()), e)
+        })?;
+        let header = format!("#{}\n", tag.as_deref().unwrap_or(""));
+        let mut prev_done = HashMap::new();
+        let mut trust_log = false;
+        if let Some(lp) = &log_path
+            && let Ok(text) = fs::read_to_string(lp)
+        {
+            trust_log = text.starts_with(&header);
+            for line in text.lines().filter(|l| !l.starts_with('#')) {
+                if let Some(rel) = line.strip_prefix('!') {
+                    // Created by this job for an older archive version: ours, never skipped.
+                    let rel = PathBuf::from(rel);
+                    let key = rel.to_string_lossy().replace('\\', "/").to_lowercase();
+                    prev_done.insert(key, (rel, u64::MAX));
+                    continue;
+                }
+                if let Some((size, rel)) = line.split_once('\t')
+                    && let Ok(size) = size.parse::<u64>()
+                {
+                    let rel = PathBuf::from(rel);
+                    let key = rel.to_string_lossy().replace('\\', "/").to_lowercase();
+                    prev_done.insert(key, (rel, size));
+                }
+            }
+        }
+        let log = match &log_path {
+            Some(lp) => {
+                if let Some(d) = lp.parent() {
+                    let _ = fs::create_dir_all(d);
+                }
+                // Append to a log for this archive version; otherwise start a
+                // new one (an append-only handle can't truncate on Windows).
+                let mut oo = OpenOptions::new();
+                oo.create(true);
+                if trust_log {
+                    oo.append(true);
+                } else {
+                    oo.write(true).truncate(true);
+                }
+                let mut f = oo
+                    .open(lp)
+                    .map_err(|e| Error::disk("Couldn't open the extraction log", e))?;
+                if !trust_log {
+                    // Files from another archive version still count as ours
+                    // (so they may be rewritten), but are never skipped.
+                    let mut text = header.clone();
+                    for (rel, _) in prev_done.values() {
+                        text.push_str(&format!("!{}\n", rel.to_string_lossy().replace('\\', "/")));
+                    }
+                    f.write_all(text.as_bytes())
+                        .map_err(|e| Error::disk("Couldn't write the extraction log", e))?;
+                }
+                Some(f)
+            }
+            None => None,
+        };
+        let shared = Arc::new(Shared {
+            err: Mutex::new(None),
+            log: Mutex::new(log),
+        });
+        let pool = BufferPool::new(CHUNK, writers * 4 + 4);
+        let mut txs = Vec::new();
+        let mut handles = Vec::new();
+        for i in 0..writers {
+            let (tx, rx) = bounded::<WMsg>(8);
+            let pool = pool.clone();
+            let shared = shared.clone();
+            handles.push(
+                std::thread::Builder::new()
+                    .name(format!("rivet-out-{i}"))
+                    .stack_size(256 * 1024)
+                    .spawn(move || writer(rx, pool, shared))
+                    .expect("spawn output writer"),
+            );
+            txs.push(tx);
+        }
+        let mut known_dirs = HashSet::new();
+        known_dirs.insert(root.to_path_buf());
+        Ok(Self {
+            root: root.to_path_buf(),
+            overwrite,
+            control,
+            progress,
+            pool,
+            txs,
+            handles,
+            shared,
+            next_id: 0,
+            cur: None,
+            created: Vec::new(),
+            created_set: HashSet::new(),
+            created_dirs: Vec::new(),
+            known_dirs,
+            replace: Vec::new(),
+            keys: HashMap::new(),
+            prev_done,
+            log_path,
+            trust_log,
+            created_root,
+            stats: SinkStats::default(),
+        })
+    }
+
+    fn check_err(&self) -> Result<()> {
+        if let Some((p, e)) = self.shared.err.lock().unwrap().take() {
+            return Err(Error::disk(format!("Writing {} failed", p.display()), e));
+        }
+        if let Some(r) = self.control.stopped() {
+            return Err(crate::download::stopped_error(r));
+        }
+        Ok(())
+    }
+
+    /// Create `dir` (relative) and any missing parents, remembering which
+    /// ones we created so rollback can remove them.
+    fn ensure_dir(&mut self, dir: &Path) -> Result<()> {
+        if self.known_dirs.contains(dir) {
+            return Ok(());
+        }
+        let mut missing = Vec::new();
+        let mut p = dir.to_path_buf();
+        while !self.known_dirs.contains(&p) && !p.exists() {
+            missing.push(p.clone());
+            match p.parent() {
+                Some(q) => p = q.to_path_buf(),
+                None => break,
+            }
+        }
+        if p.is_file() {
+            return Err(Error::new(
+                ErrorKind::Exists,
+                format!(
+                    "{} is a file, but the archive needs a folder there",
+                    p.display()
+                ),
+            ));
+        }
+        for d in missing.iter().rev() {
+            match fs::create_dir(d) {
+                Ok(()) => self.created_dirs.push(d.clone()),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => {
+                    return Err(Error::disk(
+                        format!("Couldn't create folder {}", d.display()),
+                        e,
+                    ));
+                }
+            }
+            self.known_dirs.insert(d.clone());
+        }
+        self.known_dirs.insert(dir.to_path_buf());
+        Ok(())
+    }
+
+    fn check_collision(&mut self, key: &str, rel: &Path) -> Result<()> {
+        if key == STATE_DIR || key.starts_with(&format!("{STATE_DIR}/")) {
+            return Err(Error::new(
+                ErrorKind::Integrity,
+                format!(
+                    "Refusing to extract: \"{}\" would overwrite Rivet's own state folder",
+                    rel.display()
+                ),
+            ));
+        }
+        match self.keys.get(key) {
+            Some(prev) if prev != rel => Err(Error::new(
+                ErrorKind::Exists,
+                format!(
+                    "The archive contains both \"{}\" and \"{}\". Windows treats them as the same name",
+                    prev.display(),
+                    rel.display()
+                ),
+            )),
+            _ => {
+                self.keys.insert(key.to_string(), rel.to_path_buf());
+                Ok(())
+            }
+        }
+    }
+
+    pub fn mkdir(&mut self, rel: &Path, key: &str) -> Result<()> {
+        self.check_collision(key, rel)?;
+        let full = self.root.join(rel);
+        if full.is_file() {
+            return Err(Error::new(
+                ErrorKind::Exists,
+                format!(
+                    "{} is a file, but the archive needs a folder there",
+                    full.display()
+                ),
+            ));
+        }
+        self.ensure_dir(&full)?;
+        self.stats.dirs += 1;
+        Ok(())
+    }
+
+    /// Start a file. Returns false if its data should be read and discarded
+    /// (skip policy, or already finished by an earlier run).
+    pub fn begin_file(
+        &mut self,
+        rel: &Path,
+        key: &str,
+        size: Option<u64>,
+        mtime: Option<SystemTime>,
+    ) -> Result<bool> {
+        self.check_err()?;
+        debug_assert!(self.cur.is_none(), "begin_file while a file is open");
+        self.check_collision(key, rel)?;
+        let full = self.root.join(rel);
+        if let Some(parent) = full.parent() {
+            let parent = parent.to_path_buf();
+            self.ensure_dir(&parent)?;
+        }
+        let mut discard = false;
+        let mut target = full.clone();
+        let ours_before = self.prev_done.get(key).map(|(_, s)| *s);
+        let meta = fs::symlink_metadata(&full).ok();
+        if let Some(m) = &meta {
+            if m.is_dir() {
+                return Err(Error::new(
+                    ErrorKind::Exists,
+                    format!(
+                        "{} is a folder, but the archive has a file there",
+                        full.display()
+                    ),
+                ));
+            }
+            if let Some(s) = ours_before
+                && self.trust_log
+                && Some(s) == size
+                && m.len() == s
+            {
+                // Finished by an earlier run of this job.
+                self.stats.skipped_resumed += 1;
+                self.stats.entries.push((rel.to_path_buf(), s));
+                self.created.push(full.clone());
+                self.created_set.insert(full.clone());
+                discard = true;
+            } else if self.created_set.contains(&full) || ours_before.is_some() {
+                // Our own file (duplicate entry, or unfinished earlier): rewrite.
+            } else {
+                match self.overwrite {
+                    Overwrite::Fail => {
+                        return Err(Error::new(
+                            ErrorKind::Exists,
+                            format!(
+                                "{} already exists. Use --overwrite replace or --overwrite skip",
+                                full.display()
+                            ),
+                        ));
+                    }
+                    Overwrite::Skip => {
+                        self.stats.skipped_existing += 1;
+                        discard = true;
+                    }
+                    Overwrite::Replace => {
+                        let mut t = full.clone().into_os_string();
+                        t.push(NEW_SUFFIX);
+                        target = PathBuf::from(t);
+                        self.replace.push((target.clone(), full.clone()));
+                    }
+                }
+            }
+        }
+        if !discard && target == full && !self.created_set.contains(&full) {
+            self.created.push(full.clone());
+            self.created_set.insert(full.clone());
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let w = (id as usize) % self.txs.len();
+        if !discard {
+            // Record ownership before the first byte, so an interrupted run
+            // knows this (possibly partial) file is ours to rewrite.
+            if let Some(l) = self.shared.log.lock().unwrap().as_mut() {
+                let _ = l.write_all(
+                    format!("!{}\n", rel.to_string_lossy().replace('\\', "/")).as_bytes(),
+                );
+            }
+            self.send(
+                w,
+                WMsg::Open {
+                    id,
+                    path: target,
+                    prealloc: size.filter(|&s| s >= PREALLOC_MIN),
+                },
+            )?;
+        }
+        self.cur = Some(Cur {
+            id,
+            w,
+            buf: None,
+            fill: 0,
+            written: 0,
+            key: key.to_string(),
+            rel: rel.to_path_buf(),
+            mtime,
+            discard,
+        });
+        Ok(!discard)
+    }
+
+    fn send(&self, w: usize, m: WMsg) -> Result<()> {
+        self.txs[w]
+            .send(m)
+            .map_err(|_| Error::new(ErrorKind::Disk, "Output writer stopped"))
+    }
+
+    /// Read up to `limit` bytes from `r` straight into the current file's
+    /// buffer. Returns bytes read (0 = EOF). `crc` sees every byte.
+    pub fn fill_from(
+        &mut self,
+        r: &mut dyn Read,
+        limit: u64,
+        crc: Option<&mut crc32fast::Hasher>,
+    ) -> io::Result<usize> {
+        let cur = self.cur.as_mut().expect("no open file");
+        if cur.buf.is_none() {
+            cur.buf = self.pool.get(self.control);
+            cur.fill = 0;
+            if cur.buf.is_none() {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+            }
+        }
+        let buf = cur.buf.as_mut().unwrap();
+        let room = ((buf.len() - cur.fill) as u64).min(limit) as usize;
+        let n = loop {
+            match r.read(&mut buf[cur.fill..cur.fill + room]) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                x => break x?,
+            }
+        };
+        if let Some(c) = crc {
+            c.update(&buf[cur.fill..cur.fill + n]);
+        }
+        cur.fill += n;
+        cur.written += n as u64;
+        self.progress.extracted_bytes.fetch_add(n as u64, Relaxed);
+        if cur.fill == buf.len() {
+            self.flush_buf()?;
+        }
+        Ok(n)
+    }
+
+    fn flush_buf(&mut self) -> io::Result<()> {
+        let cur = self.cur.as_mut().unwrap();
+        if let Some(buf) = cur.buf.take() {
+            if cur.discard || cur.fill == 0 {
+                self.pool.put(buf);
+            } else {
+                let (id, w, len) = (cur.id, cur.w, cur.fill);
+                self.txs[w]
+                    .send(WMsg::Data { id, buf, len })
+                    .map_err(|_| io::Error::other("output writer stopped"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Finish the current file.
+    pub fn end_file(&mut self) -> Result<u64> {
+        self.flush_buf()
+            .map_err(|e| Error::disk("Writing extracted data failed", e))?;
+        let cur = self.cur.take().expect("no open file");
+        if !cur.discard {
+            let line = format!(
+                "{}\t{}\n",
+                cur.written,
+                cur.rel.to_string_lossy().replace('\\', "/")
+            );
+            self.send(
+                cur.w,
+                WMsg::Close {
+                    id: cur.id,
+                    mtime: cur.mtime,
+                    log_line: line,
+                },
+            )?;
+            self.stats.files += 1;
+            self.stats.bytes += cur.written;
+            self.stats.entries.push((cur.rel, cur.written));
+            self.progress.extracted_files.fetch_add(1, Relaxed);
+        }
+        let _ = cur.key;
+        self.check_err()?;
+        Ok(cur.written)
+    }
+
+    fn join(&mut self) {
+        self.txs.clear();
+        for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
+    }
+
+    /// Wait until every queued write has reached the OS and report any
+    /// write error. No more files may be started afterwards.
+    pub fn wait_written(&mut self) -> Result<()> {
+        if self.cur.is_some() {
+            self.end_file()?;
+        }
+        self.join();
+        let failed = self.shared.err.lock().unwrap().take();
+        match failed {
+            Some((p, e)) => {
+                let err = Error::disk(format!("Writing {} failed", p.display()), e);
+                *self.shared.err.lock().unwrap() = None;
+                Err(err)
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Wait for all writes, then move replacements into place.
+    pub fn finish(mut self) -> Result<SinkStats> {
+        if self.cur.is_some() {
+            self.end_file()?;
+        }
+        self.join();
+        let failed = self.shared.err.lock().unwrap().take();
+        if let Some((p, e)) = failed {
+            let err = Error::disk(format!("Writing {} failed", p.display()), e);
+            self.rollback_inner();
+            return Err(err);
+        }
+        for (tmp, fin) in std::mem::take(&mut self.replace) {
+            fs::rename(&tmp, &fin)
+                .map_err(|e| Error::disk(format!("Couldn't replace {}", fin.display()), e))?;
+        }
+        *self.shared.log.lock().unwrap() = None;
+        if let Some(lp) = &self.log_path {
+            let _ = fs::remove_file(lp);
+        }
+        Ok(std::mem::take(&mut self.stats))
+    }
+
+    /// Stop and keep everything written so far plus the resume log, so a
+    /// later run can skip finished files.
+    pub fn suspend(mut self) {
+        self.cur = None;
+        self.join();
+        for (tmp, _) in std::mem::take(&mut self.replace) {
+            let _ = fs::remove_file(tmp);
+        }
+    }
+
+    /// Undo the job: delete every file and folder it created (including
+    /// files from earlier runs of the same job) and pending replacements.
+    pub fn rollback(mut self) {
+        self.cur = None;
+        self.join();
+        self.rollback_inner();
+    }
+
+    fn rollback_inner(&mut self) {
+        for (tmp, _) in self.replace.drain(..) {
+            let _ = fs::remove_file(tmp);
+        }
+        for f in self.created.drain(..) {
+            let _ = fs::remove_file(f);
+        }
+        for (_, (rel, _)) in self.prev_done.drain() {
+            let _ = fs::remove_file(self.root.join(rel));
+        }
+        *self.shared.log.lock().unwrap() = None;
+        if let Some(lp) = &self.log_path {
+            let _ = fs::remove_file(lp);
+        }
+        for d in self.created_dirs.drain(..).rev() {
+            let _ = fs::remove_dir(d);
+        }
+        if let Some(lp) = &self.log_path
+            && let Some(state_dir) = lp.parent()
+        {
+            let _ = fs::remove_dir(state_dir);
+        }
+        if self.created_root {
+            let _ = fs::remove_dir(&self.root);
+        }
+    }
+
+    /// Bytes still needed vs free space, before writing anything.
+    pub fn check_space(&self, needed: u64) -> Result<()> {
+        if let Ok(free) = rivet_platform::storage::free_space(&self.root)
+            && free < needed
+        {
+            return Err(Error::new(
+                ErrorKind::DiskFull,
+                format!(
+                    "Not enough space in {}: extracting needs {}, only {} free",
+                    self.root.display(),
+                    human(needed),
+                    human(free)
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for OutputSink<'_> {
+    fn drop(&mut self) {
+        self.join();
+    }
+}
+
+fn writer(rx: Receiver<WMsg>, pool: BufferPool, shared: Arc<Shared>) {
+    struct Open {
+        f: File,
+        path: PathBuf,
+        prealloc: Option<u64>,
+        written: u64,
+    }
+    let mut open: HashMap<u64, Open> = HashMap::new();
+    let mut failed: HashSet<u64> = HashSet::new();
+    let fail = |path: &Path, e: io::Error| {
+        let mut g = shared.err.lock().unwrap();
+        if g.is_none() {
+            *g = Some((path.to_path_buf(), e));
+        }
+    };
+    for m in rx {
+        match m {
+            WMsg::Open { id, path, prealloc } => {
+                let r = OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&path)
+                    .and_then(|f| {
+                        if let Some(n) = prealloc {
+                            f.set_len(n)?;
+                        }
+                        Ok(f)
+                    });
+                match r {
+                    Ok(f) => {
+                        open.insert(
+                            id,
+                            Open {
+                                f,
+                                path,
+                                prealloc,
+                                written: 0,
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        failed.insert(id);
+                        fail(&path, e);
+                    }
+                }
+            }
+            WMsg::Data { id, buf, len } => {
+                if let Some(o) = open.get_mut(&id) {
+                    match o.f.write_all(&buf[..len]) {
+                        Ok(()) => o.written += len as u64,
+                        Err(e) => {
+                            let o = open.remove(&id).unwrap();
+                            failed.insert(id);
+                            fail(&o.path, e);
+                        }
+                    }
+                }
+                pool.put(buf);
+            }
+            WMsg::Close {
+                id,
+                mtime,
+                log_line,
+            } => {
+                if let Some(o) = open.remove(&id) {
+                    let r = (|| {
+                        if o.prealloc.is_some_and(|p| p != o.written) {
+                            o.f.set_len(o.written)?;
+                        }
+                        if let Some(t) = mtime {
+                            let _ = o.f.set_modified(t);
+                        }
+                        Ok::<(), io::Error>(())
+                    })();
+                    drop(o.f); // CloseHandle: where AV scanning happens
+                    match r {
+                        Ok(()) => {
+                            if let Some(l) = shared.log.lock().unwrap().as_mut() {
+                                let _ = l.write_all(log_line.as_bytes());
+                            }
+                        }
+                        Err(e) => fail(&o.path, e),
+                    }
+                }
+                failed.remove(&id);
+            }
+        }
+    }
+}

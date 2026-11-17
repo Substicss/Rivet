@@ -104,6 +104,8 @@ Quick start (Command Prompt or PowerShell, in this folder):
     rivet-cli https://example.com/big.iso --dest D:\\Downloads
     rivet-cli https://example.com/tool.zip --dest C:\\Tools --sha256 <hash>
     rivet-cli https://example.com/big.iso --mirror https://mirror.example.org/big.iso
+    rivet-cli https://example.com/game.zip --dest D:\\Games\\Game     (extracts while downloading)
+    rivet-cli C:\\Downloads\\package.7z --dest C:\\Apps\\Package       (extracts a local archive)
     rivet-cli --help
 
 Ctrl+C stops a download and keeps the partial file. Run the same command again

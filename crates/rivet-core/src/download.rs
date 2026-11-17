@@ -32,6 +32,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
@@ -77,6 +78,15 @@ pub struct DownloadSpec {
     pub retry_base_delay: Duration,
     /// How often written data is flushed and the resume state saved.
     pub checkpoint_interval: Duration,
+    /// Extract the archive into `dest_dir` while it downloads.
+    pub extract: bool,
+    /// When extracting, also keep the archive file (and resume it byte-exactly).
+    pub keep_archive: bool,
+    /// Parallel output writers for extraction.
+    pub extract_writers: usize,
+    /// Streaming extraction: how far (bytes) connections may run ahead of the
+    /// extractor. Bounds the RAM used to reorder out-of-order data.
+    pub stream_window: u64,
 }
 
 impl DownloadSpec {
@@ -99,8 +109,18 @@ impl DownloadSpec {
             max_retries: 8,
             retry_base_delay: Duration::from_millis(500),
             checkpoint_interval: Duration::from_secs(3),
+            extract: false,
+            keep_archive: false,
+            extract_writers: 4,
+            stream_window: 16 << 20,
         }
     }
+}
+
+/// Archives that need random access (index at the end) can't be extracted
+/// from a pure stream: they are downloaded to disk first.
+fn needs_random_access(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(".7z")
 }
 
 #[derive(Clone, Debug)]
@@ -116,6 +136,8 @@ pub struct Outcome {
     pub skipped: bool,
     /// Most parallel connections used at once.
     pub peak_connections: u32,
+    /// Extraction result, when extracting.
+    pub extracted: Option<crate::extract::ExtractReport>,
 }
 
 #[derive(Clone, Debug)]
@@ -733,6 +755,17 @@ fn download_once(
     };
     progress.set_stage(Stage::Connecting);
 
+    // Extract while downloading, with no archive on disk (unless the format
+    // needs random access, or the user wants the archive kept).
+    let name_hint = spec
+        .file_name
+        .clone()
+        .or_else(|| job.url.file_name_hint())
+        .unwrap_or_default();
+    if spec.extract && !spec.keep_archive && !needs_random_access(&name_hint) {
+        return download_streaming(job, created_dest, started);
+    }
+
     // ---- Previous session? ------------------------------------------------
     let mut prev = ResumeState::load(&spath).filter(|s| s.url == spec.url);
     if let Some(p) = &prev {
@@ -848,6 +881,7 @@ fn finish<'a>(
     let dest = &spec.dest_dir;
     let spath = state_path(dest, &spec.url);
     let progress = job.progress;
+    let control = job.control;
 
     let file_name = choose_name(spec, prev.as_ref(), &acc);
     // A previous part under another name (e.g. Content-Disposition changed) is stale.
@@ -902,6 +936,7 @@ fn finish<'a>(
                     final_url: acc.final_url.to_string(),
                     skipped: true,
                     peak_connections: 0,
+                    extracted: None,
                 });
             }
             Overwrite::Replace => {}
@@ -980,7 +1015,45 @@ fn finish<'a>(
     let mut ranges = acc.ranges;
     let mut validator = acc.validator.clone();
     let mut peak = 0u32;
-    let (net_result, writer_result, verify_result) = std::thread::scope(|s| {
+    let archive_done = AtomicBool::new(false);
+    let verdict_cell: Mutex<Option<Result<()>>> = Mutex::new(None);
+    let cd = if spec.extract {
+        prefetch_central_directory(&job, &acc, &file_name)
+    } else {
+        None
+    };
+    let (net_result, writer_result, verify_result, extract_result) = std::thread::scope(|s| {
+        // --keep-archive: extract from the part file while it downloads.
+        let extractor = spec.extract.then(|| {
+            let (written, archive_done, verdict_cell, ppath, file_name, cd) = (
+                &written,
+                &archive_done,
+                &verdict_cell,
+                &ppath,
+                &file_name,
+                &cd,
+            );
+            let total = acc.total;
+            let tag = archive_tag(acc.total, &acc.validator);
+            std::thread::Builder::new()
+                .name("rivet-extract".into())
+                .spawn_scoped(s, move || {
+                    run_follow_extract(
+                        spec,
+                        ppath,
+                        file_name,
+                        cd.as_deref(),
+                        written,
+                        archive_done,
+                        verdict_cell,
+                        total,
+                        &tag,
+                        progress,
+                        control,
+                    )
+                })
+                .expect("spawn extractor")
+        });
         let writer = {
             let pool = pool.clone();
             let (file, state, spath, written) = (&file, &mut state, &spath, &written);
@@ -1030,6 +1103,7 @@ fn finish<'a>(
                 acc.total.unwrap(),
                 &done,
                 max_conns,
+                None,
             );
             peak = r.1;
             r.0
@@ -1046,16 +1120,34 @@ fn finish<'a>(
                 &mut ranges,
                 &mut validator,
                 &mut attempts,
-                &file,
+                Some(&file),
             )
         };
         progress.connections.store(0, Relaxed);
         drop(to_writer);
         let w = writer.join().expect("writer panicked");
+        archive_done.store(true, Relaxed);
         let v = verifier.map(|h| h.join().expect("verifier panicked"));
-        (net_result, w, v)
+        // Tell the extractor whether the archive checked out.
+        let verdict = match (&v, &spec.expected) {
+            (Some(Ok((d, _))), Some(exp)) if *d != exp.digest => Err(hash_mismatch(exp, d)),
+            (Some(Err(e)), _) => Err(Error::new(
+                ErrorKind::Integrity,
+                format!("Verification failed: {e}"),
+            )),
+            _ => Ok(()),
+        };
+        *verdict_cell.lock().unwrap() = Some(verdict);
+        let x = extractor.map(|h| h.join().expect("extractor panicked"));
+        (net_result, w, v, x)
     });
     let written = written.into_inner().unwrap();
+    // An extraction failure is reported after the archive itself is finalized.
+    let (extracted, extract_err) = match extract_result {
+        Some(Ok(r)) => (Some(r), None),
+        Some(Err(e)) => (None, Some(e)),
+        None => (None, None),
+    };
 
     // ---- Outcome ----------------------------------------------------------------
     if let Err(e) = writer_result {
@@ -1141,15 +1233,7 @@ fn finish<'a>(
             if d != exp.digest {
                 drop(file);
                 rollback(false);
-                return Err(Error::new(
-                    ErrorKind::Integrity,
-                    format!(
-                        "{} mismatch: expected {}, got {}. The download is corrupt or the hash you gave is wrong; the partial file was removed",
-                        exp.algo.name(),
-                        to_hex(&exp.digest),
-                        to_hex(&d)
-                    ),
-                ));
+                return Err(hash_mismatch(exp, &d));
             }
             Some((exp.algo, d))
         }
@@ -1187,6 +1271,16 @@ fn finish<'a>(
     })?;
     let _ = fs::remove_file(&spath);
     let _ = fs::remove_dir(dest.join(STATE_DIR));
+    if let Some(e) = extract_err {
+        return Err(Error {
+            message: format!(
+                "{} (the archive itself was saved as {})",
+                e.message,
+                final_path.display()
+            ),
+            ..e
+        });
+    }
     progress.set_stage(Stage::Done);
     Ok(Outcome {
         path: final_path,
@@ -1197,7 +1291,342 @@ fn finish<'a>(
         final_url: acc.final_url.to_string(),
         skipped: false,
         peak_connections: peak,
+        extracted,
     })
+}
+
+fn hash_mismatch(exp: &Expected, got: &[u8]) -> Error {
+    Error::new(
+        ErrorKind::Integrity,
+        format!(
+            "{} mismatch: expected {}, got {}. The download is corrupt or the hash you gave is wrong; nothing was kept",
+            exp.algo.name(),
+            to_hex(&exp.digest),
+            to_hex(got)
+        ),
+    )
+}
+
+/// Identifies one version of the archive for the extraction resume log.
+fn archive_tag(total: Option<u64>, v: &Validator) -> String {
+    format!(
+        "{}|{}",
+        total.map(|t| t.to_string()).unwrap_or_default(),
+        v.header_value().unwrap_or("")
+    )
+}
+
+pub fn extract_log_path(dest: &Path, url: &str) -> PathBuf {
+    dest.join(STATE_DIR).join(format!("{}.done", url_key(url)))
+}
+
+impl Job<'_> {
+    /// Read `len` bytes at `start` with one range request.
+    fn fetch_range(&self, url: &Url, start: u64, len: usize) -> std::result::Result<Vec<u8>, Fail> {
+        let (mut link, resp, acc) = self.request(
+            url,
+            start,
+            Some(start + len as u64 - 1),
+            None,
+            true,
+            false,
+            None,
+        )?;
+        if resp.status != 206 || acc.start != start {
+            return Err(Fail::Fatal(Error::new(
+                ErrorKind::Http,
+                "the server didn't honour a byte-range request",
+            )));
+        }
+        let mut out = Vec::with_capacity(len);
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            let n = link.c.read_body(&mut buf).map_err(|e| Fail::Retry {
+                err: Error::io(ErrorKind::Network, "Range request failed", e),
+                after: None,
+                status: None,
+            })?;
+            if n == 0 || out.len() + n > len {
+                out.extend_from_slice(&buf[..n.min(len - out.len())]);
+                return Ok(out);
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+    }
+}
+
+/// For zips on servers with byte ranges: read the central directory (at the
+/// end of the file) before streaming, so every entry's size and CRC are known.
+fn prefetch_central_directory(
+    job: &Job<'_>,
+    acc: &Accepted,
+    name: &str,
+) -> Option<Vec<crate::extract::CdEntry>> {
+    let total = acc.total?;
+    if !acc.ranges || !name.to_ascii_lowercase().ends_with(".zip") {
+        return None;
+    }
+    let mut ra = |off: u64, len: usize| -> io::Result<Vec<u8>> {
+        job.fetch_range(&acc.final_url, off, len)
+            .or_else(|f| match f {
+                Fail::Gone(_) => job.fetch_range(&job.url, off, len),
+                f => Err(f),
+            })
+            .map_err(|f| io::Error::other(fail_to_error(f).message))
+    };
+    match crate::extract::read_central_directory(total, &mut ra) {
+        Ok(cd) => {
+            (job.events)(Event::Info(format!(
+                "read the zip index up front ({} entries)",
+                cd.len()
+            )));
+            Some(cd)
+        }
+        Err(e) => {
+            (job.events)(Event::Info(format!(
+                "couldn't read the zip index up front ({e}); extracting without it"
+            )));
+            None
+        }
+    }
+}
+
+fn extract_opts(spec: &DownloadSpec, tag: &str) -> crate::extract::ExtractOptions {
+    crate::extract::ExtractOptions {
+        overwrite: spec.overwrite,
+        writers: spec.extract_writers,
+        log_path: Some(extract_log_path(&spec.dest_dir, &spec.url)),
+        tag: Some(tag.to_string()),
+    }
+}
+
+/// `--keep-archive`: extract from the part file while it downloads. Waits for
+/// the archive checksum verdict before committing.
+#[allow(clippy::too_many_arguments)]
+fn run_follow_extract(
+    spec: &DownloadSpec,
+    ppath: &Path,
+    name: &str,
+    cd: Option<&[crate::extract::CdEntry]>,
+    written: &Mutex<RangeSet>,
+    done: &AtomicBool,
+    verdict: &Mutex<Option<Result<()>>>,
+    total: Option<u64>,
+    tag: &str,
+    progress: &Progress,
+    control: &Control,
+) -> Result<crate::extract::ExtractReport> {
+    let wait_verdict = || -> Result<()> {
+        loop {
+            if let Some(v) = verdict.lock().unwrap().take() {
+                return v;
+            }
+            if let Some(r) = control.stopped() {
+                return Err(stopped_error(r));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let opts = extract_opts(spec, tag);
+    if needs_random_access(name) {
+        // 7z keeps its index at the end: wait for the whole archive.
+        while !done.load(Relaxed) {
+            if let Some(r) = control.stopped() {
+                return Err(stopped_error(r));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        wait_verdict()?;
+        return crate::extract::sevenz::extract_7z(ppath, &spec.dest_dir, &opts, progress, control);
+    }
+    let f = File::open(ppath)
+        .map_err(|e| Error::disk(format!("Couldn't read {}", ppath.display()), e))?;
+    let mut fr = crate::stream::FollowReader::new(f, written, done, total, progress, control);
+    crate::extract::extract_from(
+        &mut fr,
+        name,
+        cd,
+        &spec.dest_dir,
+        &opts,
+        progress,
+        control,
+        &wait_verdict,
+    )
+}
+
+/// Extract while downloading, with no archive on disk: network buffers go
+/// through the reassembler straight into the extractor.
+fn download_streaming(job: Job<'_>, created_dest: bool, started: Instant) -> Result<Outcome> {
+    let spec = job.spec;
+    let progress = job.progress;
+    let control = job.control;
+    let dest = &spec.dest_dir;
+    let mut attempts = 0u32;
+    let (link, acc) = job
+        .request_retrying(0, None, &mut attempts)
+        .map_err(fail_to_error)?;
+    let name = choose_name(spec, None, &acc);
+    let total = acc.total;
+    progress
+        .total
+        .store(total.unwrap_or(crate::progress::UNKNOWN), Relaxed);
+    progress.resumed_from.store(0, Relaxed);
+    progress.written.store(0, Relaxed);
+    let log_path = extract_log_path(dest, &spec.url);
+    if log_path.exists() {
+        (job.events)(Event::Info(
+            "resuming: files the previous attempt finished will be skipped".into(),
+        ));
+    }
+    let tag = archive_tag(total, &acc.validator);
+    let cd = prefetch_central_directory(&job, &acc, &name);
+
+    let max_conns = spec.max_connections.clamp(1, MAX_CONNECTIONS) as usize;
+    let segmented = acc.ranges && max_conns > 1 && total.is_some_and(|t| t >= 2 * spec.min_split);
+    let window = spec.stream_window.max(4 * spec.min_split);
+    let bs = 256 * 1024usize;
+    let buffers = (window / bs as u64) as usize
+        + (window / spec.min_split.max(1)) as usize
+        + 2 * max_conns
+        + 4;
+    let pool = BufferPool::new(bs, buffers);
+    let (tx, rx) = bounded::<Msg>(buffers);
+    let digest_cell: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+    let opts = extract_opts(spec, &tag);
+    let verify = || -> Result<()> {
+        match &spec.expected {
+            None => Ok(()),
+            Some(exp) => match digest_cell.lock().unwrap().take() {
+                Some(d) if d == exp.digest => Ok(()),
+                Some(d) => Err(hash_mismatch(exp, &d)),
+                None => Err(Error::new(
+                    ErrorKind::Integrity,
+                    "The archive hash couldn't be computed",
+                )),
+            },
+        }
+    };
+    let mut peak = 1u32;
+    let (mut t2, mut r2, mut v2) = (total, acc.ranges, acc.validator.clone());
+    let (net, ext) = std::thread::scope(|s| {
+        let (pool2, name, cd, opts, verify, digest_cell) =
+            (pool.clone(), &name, &cd, &opts, &verify, &digest_cell);
+        let ext = std::thread::Builder::new()
+            .name("rivet-extract".into())
+            .spawn_scoped(s, move || {
+                let mut re = crate::stream::Reassembler::new(
+                    rx,
+                    pool2.clone(),
+                    total,
+                    spec.expected.as_ref().map(|e| e.algo),
+                    progress,
+                    control,
+                )
+                .digest_into(digest_cell);
+                let r = crate::extract::extract_from(
+                    &mut re,
+                    name,
+                    cd.as_deref(),
+                    dest,
+                    opts,
+                    progress,
+                    control,
+                    verify,
+                );
+                drop(re);
+                pool2.close(); // wake any connection waiting on the window or a buffer
+                r
+            })
+            .expect("spawn extractor");
+        let net = if segmented {
+            let r = crate::segmented::run(
+                &job,
+                link,
+                &acc,
+                &tx,
+                &pool,
+                total.unwrap(),
+                &RangeSet::new(),
+                max_conns,
+                Some(window),
+            );
+            peak = r.1;
+            r.0
+        } else {
+            progress.connections.store(1, Relaxed);
+            network_loop(
+                &job,
+                Some(link),
+                &tx,
+                &pool,
+                0,
+                &mut t2,
+                &mut r2,
+                &mut v2,
+                &mut attempts,
+                None,
+            )
+        };
+        progress.connections.store(0, Relaxed);
+        drop(tx);
+        (net, ext.join().expect("extractor panicked"))
+    });
+
+    match (ext, net) {
+        (Ok(rep), _) => {
+            let _ = fs::remove_dir(dest.join(STATE_DIR));
+            progress.set_stage(Stage::Done);
+            Ok(Outcome {
+                path: dest.clone(),
+                bytes: total.unwrap_or_else(|| progress.consumed.load(Relaxed)),
+                elapsed: started.elapsed(),
+                resumed_from: 0,
+                digest: spec.expected.as_ref().map(|e| (e.algo, e.digest.clone())),
+                final_url: acc.final_url.to_string(),
+                skipped: false,
+                peak_connections: peak,
+                extracted: Some(rep),
+            })
+        }
+        (Err(xe), Err(ne))
+            if matches!(
+                xe.kind,
+                ErrorKind::Network | ErrorKind::Interrupted | ErrorKind::Cancelled
+            ) =>
+        {
+            let files = progress.extracted_files.load(Relaxed);
+            if ne.kind == ErrorKind::Cancelled && created_dest {
+                let _ = fs::remove_dir(dest.join(STATE_DIR));
+                let _ = fs::remove_dir(dest);
+            }
+            Err(match ne.kind {
+                ErrorKind::Cancelled => Error::new(
+                    ErrorKind::Cancelled,
+                    "Cancelled; everything extracted so far was removed",
+                ),
+                ErrorKind::Interrupted => Error::new(
+                    ErrorKind::Interrupted,
+                    format!(
+                        "Stopped after extracting {files} files. Run the same command again to resume: finished files are skipped"
+                    ),
+                ),
+                _ => Error {
+                    message: format!(
+                        "{}. The {files} files extracted so far were kept; run the same command again to resume",
+                        ne.message
+                    ),
+                    ..ne
+                },
+            })
+        }
+        (Err(xe), _) => {
+            if created_dest {
+                let _ = fs::remove_dir(dest.join(STATE_DIR));
+                let _ = fs::remove_dir(dest);
+            }
+            Err(xe)
+        }
+    }
 }
 
 fn open_part(path: &Path, resuming: bool, total: Option<u64>) -> io::Result<File> {
@@ -1234,7 +1663,7 @@ fn network_loop<'a>(
     ranges: &mut bool,
     validator: &mut Validator,
     attempts: &mut u32,
-    file: &File,
+    file: Option<&File>,
 ) -> Result<()> {
     let progress = job.progress;
     let control = job.control;
@@ -1280,7 +1709,7 @@ fn network_loop<'a>(
                             offset = 0;
                             to_writer.send(Msg::Reset).map_err(|_| writer_gone())?;
                             if acc.total != *total
-                                && let Some(t) = acc.total
+                                && let (Some(t), Some(file)) = (acc.total, file)
                             {
                                 file.set_len(t).map_err(|e| {
                                     Error::disk("Couldn't resize the partial file", e)

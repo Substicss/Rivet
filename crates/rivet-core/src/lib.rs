@@ -4,6 +4,7 @@
 pub mod control;
 pub mod download;
 pub mod error;
+pub mod extract;
 pub mod hash;
 pub mod http;
 pub mod names;
@@ -12,6 +13,7 @@ pub mod progress;
 pub mod rangeset;
 mod segmented;
 pub mod state;
+mod stream;
 pub mod url;
 
 pub use control::Control;

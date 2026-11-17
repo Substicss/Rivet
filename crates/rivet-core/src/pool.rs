@@ -99,6 +99,10 @@ impl BufferPool {
         self.0.closed.store(true, Ordering::SeqCst);
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.0.closed.load(Ordering::Relaxed)
+    }
+
     pub fn buf_size(&self) -> usize {
         self.0.buf_size
     }

@@ -16,6 +16,7 @@ pub enum Stage {
     Done = 4,
     Failed = 5,
     Retrying = 6,
+    Extracting = 7,
 }
 
 impl Stage {
@@ -27,6 +28,7 @@ impl Stage {
             4 => Stage::Done,
             5 => Stage::Failed,
             6 => Stage::Retrying,
+            7 => Stage::Extracting,
             _ => Stage::Connecting,
         }
     }
@@ -39,6 +41,7 @@ impl Stage {
             Stage::Done => "done",
             Stage::Failed => "failed",
             Stage::Retrying => "retrying",
+            Stage::Extracting => "extracting",
         }
     }
 }
@@ -56,6 +59,11 @@ pub struct Progress {
     pub resumed_from: AtomicU64,
     pub retries: AtomicU32,
     pub connections: AtomicU32,
+    /// Archive bytes handed to the extractor so far (in order).
+    pub consumed: AtomicU64,
+    /// Files and bytes written by extraction.
+    pub extracted_files: AtomicU64,
+    pub extracted_bytes: AtomicU64,
     stage: AtomicU8,
 }
 
@@ -69,6 +77,9 @@ impl Default for Progress {
             resumed_from: AtomicU64::new(0),
             retries: AtomicU32::new(0),
             connections: AtomicU32::new(0),
+            consumed: AtomicU64::new(0),
+            extracted_files: AtomicU64::new(0),
+            extracted_bytes: AtomicU64::new(0),
             stage: AtomicU8::new(0),
         }
     }
@@ -83,6 +94,9 @@ pub struct Snapshot {
     pub resumed_from: u64,
     pub retries: u32,
     pub connections: u32,
+    pub consumed: u64,
+    pub extracted_files: u64,
+    pub extracted_bytes: u64,
     pub stage: Stage,
 }
 
@@ -103,6 +117,9 @@ impl Progress {
             resumed_from: self.resumed_from.load(Relaxed),
             retries: self.retries.load(Relaxed),
             connections: self.connections.load(Relaxed),
+            consumed: self.consumed.load(Relaxed),
+            extracted_files: self.extracted_files.load(Relaxed),
+            extracted_bytes: self.extracted_bytes.load(Relaxed),
             stage: self.stage(),
         }
     }

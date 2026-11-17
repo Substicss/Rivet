@@ -97,12 +97,13 @@ struct Sched {
 impl Sched {
     /// Give worker `wid` a segment: an unowned one (lowest offset first, to keep
     /// writes roughly sequential), else the back half of the largest one.
-    fn assign(&mut self, wid: usize, min_split: u64) -> Option<usize> {
+    /// `limit`: only hand out bytes below it (the streaming window).
+    fn assign(&mut self, wid: usize, min_split: u64, limit: u64) -> Option<usize> {
         if let Some((i, _)) = self
             .segs
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.owner.is_none() && s.pos < s.end)
+            .filter(|(_, s)| s.owner.is_none() && s.pos < s.end && s.pos < limit)
             .min_by_key(|(_, s)| s.pos)
         {
             self.segs[i].owner = Some(wid);
@@ -112,8 +113,8 @@ impl Sched {
             .segs
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.owner.is_some() && s.pos < s.end)
-            .map(|(i, s)| (i, s.end - s.pos))
+            .filter(|(_, s)| s.owner.is_some() && s.pos < s.end && s.pos < limit)
+            .map(|(i, s)| (i, s.end.min(limit) - s.pos))
             .max_by_key(|&(_, r)| r)?;
         if rem < 2 * min_split {
             return None;
@@ -134,10 +135,12 @@ impl Sched {
         Some(self.segs.len() - 1)
     }
 
-    fn has_work(&self, min_split: u64) -> bool {
-        self.segs
-            .iter()
-            .any(|s| s.pos < s.end && (s.owner.is_none() || s.end - s.pos >= 2 * min_split))
+    fn has_work(&self, min_split: u64, limit: u64) -> bool {
+        self.segs.iter().any(|s| {
+            s.pos < s.end
+                && s.pos < limit
+                && (s.owner.is_none() || s.end.min(limit) - s.pos >= 2 * min_split)
+        })
     }
 
     fn done(&self) -> bool {
@@ -204,6 +207,9 @@ struct Ctx<'j, 'a> {
     target: AtomicUsize,
     /// No new connections before this time (after a 429/503).
     cooldown_until_ms: AtomicU64,
+    /// Streaming extraction: connections stay within this many bytes ahead
+    /// of what the extractor has consumed (`Progress::consumed`).
+    window: Option<u64>,
 }
 
 enum End {
@@ -220,6 +226,14 @@ enum End {
 impl<'a> Ctx<'_, 'a> {
     fn now_ms(&self) -> u64 {
         self.t0.elapsed().as_millis() as u64
+    }
+
+    /// Highest offset (exclusive) connections may download right now.
+    fn limit(&self) -> u64 {
+        match self.window {
+            Some(w) => self.job.progress.consumed.load(Relaxed).saturating_add(w),
+            None => u64::MAX,
+        }
     }
 
     fn active(&self) -> usize {
@@ -427,7 +441,9 @@ impl<'a> Ctx<'_, 'a> {
             let (seg, mi, pre) = match initial.take() {
                 Some((link, seg)) => (seg, 0, Some(link)),
                 None => {
-                    let Some(seg) = self.sched.lock().unwrap().assign(wid, self.min_split) else {
+                    let lim = self.limit();
+                    let Some(seg) = self.sched.lock().unwrap().assign(wid, self.min_split, lim)
+                    else {
                         break;
                     };
                     let Some(mi) = self.pick_mirror() else {
@@ -534,6 +550,24 @@ impl<'a> Ctx<'_, 'a> {
             if control.stopped().is_some() {
                 return End::Stopped;
             }
+            // Streaming window: wait while we are too far ahead of the extractor.
+            let lim = loop {
+                let lim = self.limit();
+                if *pos < lim {
+                    break lim;
+                }
+                if control.stopped().is_some() {
+                    return End::Stopped;
+                }
+                if self.sched.lock().unwrap().halt {
+                    return End::Lost;
+                }
+                if self.pool.is_closed() {
+                    return End::WriterGone; // the consumer has finished or failed
+                }
+                slot.last_read_ms.store(self.now_ms(), Relaxed); // paused, not stalled
+                std::thread::sleep(Duration::from_millis(2));
+            };
             let Some(mut buf) = self.pool.get(control) else {
                 return if control.stopped().is_some() {
                     End::Stopped
@@ -541,7 +575,7 @@ impl<'a> Ctx<'_, 'a> {
                     End::WriterGone
                 };
             };
-            let want = (buf.len() as u64).min(end - *pos) as usize;
+            let want = (buf.len() as u64).min(end - *pos).min(lim - *pos) as usize;
             let (mut fill, mut eof, mut err) = (0, false, None);
             while fill < want {
                 match link.c.read_body(&mut buf[fill..want]) {
@@ -632,6 +666,7 @@ pub(crate) fn run<'a>(
     total: u64,
     done: &RangeSet,
     max_conns: usize,
+    window: Option<u64>,
 ) -> (Result<()>, u32) {
     let spec = job.spec;
     let control = job.control;
@@ -685,6 +720,7 @@ pub(crate) fn run<'a>(
         t0: Instant::now(),
         target: AtomicUsize::new((spec.initial_connections as usize).clamp(1, max_conns)),
         cooldown_until_ms: AtomicU64::new(0),
+        window,
     };
     let stall_ms = spec.stall_timeout.as_millis() as u64;
     let mut peak = 1u32;
@@ -712,7 +748,7 @@ pub(crate) fn run<'a>(
 
         loop {
             std::thread::sleep(Duration::from_millis(40));
-            if control.stopped().is_some() {
+            if control.stopped().is_some() || pool.is_closed() {
                 break;
             }
             let active = ctx.active();
@@ -806,7 +842,11 @@ pub(crate) fn run<'a>(
             // Fill free slots while there is work to hand out.
             while ctx.now_ms() >= ctx.cooldown_until_ms.load(SeqCst)
                 && ctx.active() < ctx.target.load(SeqCst)
-                && ctx.sched.lock().unwrap().has_work(ctx.min_split)
+                && ctx
+                    .sched
+                    .lock()
+                    .unwrap()
+                    .has_work(ctx.min_split, ctx.limit())
             {
                 let Some(wid) = ctx.slots.iter().position(|s| !s.active.load(SeqCst)) else {
                     break;
@@ -864,10 +904,10 @@ mod tests {
     #[test]
     fn assigns_unowned_lowest_first_then_splits_largest() {
         let mut s = sched(&[(500, 600, None), (100, 200, None), (0, 10_000_000, Some(0))]);
-        assert_eq!(s.assign(1, 1 << 20), Some(1));
-        assert_eq!(s.assign(2, 1 << 20), Some(0));
+        assert_eq!(s.assign(1, 1 << 20, u64::MAX), Some(1));
+        assert_eq!(s.assign(2, 1 << 20, u64::MAX), Some(0));
         // Next: split the big owned one, aligned to 64 KiB.
-        let i = s.assign(3, 1 << 20).unwrap();
+        let i = s.assign(3, 1 << 20, u64::MAX).unwrap();
         let (a, b) = (s.segs[2].end, s.segs[i].pos);
         assert_eq!(a, b);
         assert_eq!(b % SPLIT_ALIGN, 0);
@@ -879,9 +919,9 @@ mod tests {
     #[test]
     fn no_split_below_min() {
         let mut s = sched(&[(0, 3 << 20, Some(0))]);
-        assert!(s.assign(1, 2 << 20).is_none());
-        assert!(!s.has_work(2 << 20));
-        assert!(s.has_work(1 << 20));
+        assert!(s.assign(1, 2 << 20, u64::MAX).is_none());
+        assert!(!s.has_work(2 << 20, u64::MAX));
+        assert!(s.has_work(1 << 20, u64::MAX));
     }
 
     #[test]
@@ -917,7 +957,7 @@ mod tests {
             }
             let w = rnd(5) as usize;
             match owned[w] {
-                None => owned[w] = s.assign(w, 256 * 1024),
+                None => owned[w] = s.assign(w, 256 * 1024, u64::MAX),
                 Some(seg) => {
                     let from = s.segs[seg].pos;
                     let n = rnd(300_000) + 1;

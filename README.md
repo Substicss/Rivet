@@ -1,20 +1,22 @@
 # Rivet
 
 A small, fast, native downloader and installer for Windows. It takes a link,
-or several mirrors of the same file, and downloads over parallel connections
-straight to the final location. It resumes after crashes and reboots and
-verifies the file while it downloads. There is no browser engine and no
-runtime, just two small static executables.
+or several mirrors of the same file, downloads over parallel connections, and
+extracts archives **while they download**, straight into the destination
+with no temporary archive. It resumes after crashes and reboots and verifies
+everything as it goes. There is no browser engine and no runtime, just two
+small static executables.
 
-> **Status: milestone (b) of 8.** HTTP(S) downloads with resume, parallel
-> segments and mirrors. Archive extraction, routing, resource limits, torrents
-> and the GUI follow in later milestones (see [DESIGN.md](DESIGN.md)).
+> **Status: milestone (c) of 8.** HTTP(S) downloads with resume, parallel
+> segments and mirrors, and streaming extraction of zip, tar, tar.gz/xz/zst,
+> .gz/.xz/.zst and 7z. Routing rules, resource limits, torrents and the GUI
+> follow in later milestones (see [DESIGN.md](DESIGN.md)).
 
 ## Executables
 
 | file | what | size (lite, release) |
 |---|---|---|
-| `rivet-cli.exe` | console / silent / scripted use | about 0.7 MiB |
+| `rivet-cli.exe` | console / silent / scripted use | about 1.4 MiB |
 | `rivet.exe` | GUI (placeholder until milestone (g)) | about 0.2 MiB |
 
 Both are statically linked against the C runtime and depend only on Windows
@@ -35,9 +37,40 @@ rivet-cli https://example.com/tool.zip --dest C:\Tools --sha256 9f86d081884c7d65
 ```
 
 ```bash
+rivet-cli https://example.com/game.tar.zst --dest D:\Games\Game --keep-archive
+```
+
+```bash
+rivet-cli C:\Downloads\package.7z --dest C:\Apps\Package
+```
+
+```bash
 rivet-cli https://example.com/big.iso --dest D:\Downloads --dry-run
 ```
 
+* **Extract while downloading.** Links ending in .zip, .tar, .tar.gz/.tgz,
+  .tar.xz/.txz, .tar.zst, .gz, .xz, .zst or .7z are extracted into `--dest`
+  as the bytes arrive (`-x` forces extraction, `--no-extract` saves the file
+  as-is). Parallel connections stay inside a read-ahead window, 16 MiB by
+  default (`--window`), so out-of-order data never needs more RAM than that,
+  and nothing touches the disk except the extracted files. For zips on servers
+  with byte ranges, the zip index is read first, so every file's size and CRC
+  are known up front, along with space and overwrite conflicts. `--keep-archive`
+  also saves the archive and extracts from it as it grows. 7z keeps its index
+  at the end, so a 7z is downloaded first and then extracted. A local archive
+  path in place of a link just extracts it.
+* **Safe extraction.** Entries that would land outside the destination
+  (`../`, absolute paths, drive letters, `:` streams) stop the job. Reserved
+  names (CON, NUL and so on) are renamed with a warning. Two entries that differ
+  only in case are an error. Symlinks and devices are skipped. zip CRCs, xz
+  and zstd checksums, and tar header checksums are checked. A damaged archive
+  stops the download and removes everything extracted. Existing files follow
+  `--overwrite`, and with `replace` the originals stay in place until the
+  whole job has succeeded.
+* **Resuming an extraction.** Ctrl+C keeps the files finished so far. The
+  next run skips them, as long as the archive on the server is unchanged
+  (same size and ETag). The archive itself is downloaded again unless
+  `--keep-archive` was used.
 * **Parallel connections.** When the server supports byte ranges, Rivet
   starts with 4 connections and adds more, up to `--connections` (default 8,
   max 16), while throughput keeps rising. It stops adding on a plateau or when
@@ -102,9 +135,9 @@ sizes, and fails if either is over 3 MiB.
 cargo test --workspace
 ```
 
-This runs 83 tests against a local HTTP server that can drop connections,
-stall, throttle each connection, limit concurrent connections, redirect,
-return error statuses, and swap the file mid-download. Areas covered:
+This runs 127 tests, most against a local HTTP server that can drop
+connections, stall, throttle each connection, limit concurrent connections,
+redirect, return error statuses, and swap the file mid-download. Areas covered:
 
 * parallel speed-up under a per-connection throttle, adaptive ramp-up, and
   respecting a server's connection limit
@@ -116,6 +149,12 @@ return error statuses, and swap the file mid-download. Areas covered:
   cancel rollback, socket-leak checks, hash mismatch, overwrite policies,
   chunked bodies, empty files
 * a randomised check that range splitting never loses or duplicates a byte
+* every archive format round-tripped (including ZIP64, data descriptors,
+  self-extractor prefixes, pax and GNU long names), plus truncated,
+  corrupted and hostile archives (zip-slip, ADS, encrypted entries)
+* extracting while downloading through a tiny window over parallel
+  connections, stopping the download early on a damaged archive, resuming
+  after a stop, a changed archive on resume, and wrong archive hashes
 * a CLI test that force-kills `rivet-cli.exe` mid-download and checks the
   resume
 
@@ -183,7 +222,7 @@ Notes for honest numbers:
 
 ```
 crates/rivet-core        engine (no UI): HTTP client, segmented engine,
-                         pipeline, resume, verify
+                         pipeline, resume, verify, streaming extraction
 crates/rivet-platform    Windows layer: abortable TCP, TLS (SChannel),
                          storage, process stats
 crates/rivet-cli         rivet-cli.exe

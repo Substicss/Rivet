@@ -16,6 +16,7 @@ rivet-cli: fast, resumable downloads straight to their destination
 
 USAGE:
     rivet-cli [OPTIONS] <URL> [--dest <DIR>]
+    rivet-cli [OPTIONS] <ARCHIVE-FILE> --dest <DIR>     (extract a local archive)
 
 OPTIONS:
     -u, --url <URL>            Link to download (http:// or https://)
@@ -24,6 +25,10 @@ OPTIONS:
     -m, --mirror <URL>         Another source for the same file (repeatable)
     -c, --connections <N>      Max parallel connections, 1-16 [default: 8]
         --min-split <KIB>      Smallest range handed to a new connection [default: 1024]
+    -x, --extract              Extract the download (default for .zip .tar.* .tgz .7z ...)
+        --no-extract           Save archives as files instead of extracting
+        --keep-archive         When extracting, also keep the archive file
+        --window <MIB>         Streaming extraction read-ahead (RAM) [default: 16]
         --sha256 <HEX>         Verify SHA-256 while downloading
         --blake3 <HEX>         Verify BLAKE3 while downloading
         --crc32 <HEX>          Verify CRC32 while downloading
@@ -48,8 +53,37 @@ EXIT CODES:
     5 hash mismatch     6 target exists   130 stopped by user   1 other
 ";
 
+#[derive(PartialEq)]
+enum ExtractMode {
+    Auto,
+    Yes,
+    No,
+}
+
+const ARCHIVE_EXT: [&str; 13] = [
+    ".zip",
+    ".tar",
+    ".tgz",
+    ".tar.gz",
+    ".txz",
+    ".tar.xz",
+    ".tzst",
+    ".tar.zst",
+    ".7z",
+    ".tar.zstd",
+    ".gz",
+    ".xz",
+    ".zst",
+];
+
+fn looks_like_archive(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    ARCHIVE_EXT.iter().any(|e| n.ends_with(e))
+}
+
 struct Args {
     spec: DownloadSpec,
+    extract: ExtractMode,
     dry_run: bool,
     silent: bool,
     stats: bool,
@@ -62,6 +96,7 @@ fn parse_args() -> Result<Option<Args>, String> {
     let mut dest: Option<PathBuf> = None;
     let mut spec = DownloadSpec::new("", "");
     let (mut dry_run, mut silent, mut stats) = (false, false, false);
+    let mut extract = ExtractMode::Auto;
     let mut expected: Option<Expected> = None;
     fn val(p: &mut lexopt::Parser) -> Result<String, String> {
         p.value()
@@ -103,6 +138,10 @@ fn parse_args() -> Result<Option<Args>, String> {
                 spec.initial_connections = spec.initial_connections.min(c);
             }
             Long("min-split") => spec.min_split = n::<u64>(&mut p, "--min-split")? * 1024,
+            Short('x') | Long("extract") => extract = ExtractMode::Yes,
+            Long("no-extract") => extract = ExtractMode::No,
+            Long("keep-archive") => spec.keep_archive = true,
+            Long("window") => spec.stream_window = n::<u64>(&mut p, "--window")? << 20,
             Long(a @ ("sha256" | "blake3" | "crc32")) => {
                 let algo = match a {
                     "sha256" => HashAlgo::Sha256,
@@ -155,8 +194,24 @@ fn parse_args() -> Result<Option<Args>, String> {
     if spec.net.read_timeout.is_zero() || spec.net.connect_timeout.is_zero() {
         return Err("timeouts must be greater than zero".into());
     }
+    let name_hint = spec.file_name.clone().unwrap_or_else(|| {
+        spec.url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("")
+            .to_string()
+    });
+    spec.extract = match extract {
+        ExtractMode::Yes => true,
+        ExtractMode::No => false,
+        ExtractMode::Auto => looks_like_archive(&name_hint),
+    };
     Ok(Some(Args {
         spec,
+        extract,
         dry_run,
         silent,
         stats,
@@ -341,9 +396,71 @@ fn main() -> ExitCode {
         };
     }
 
-    out.line(&format!("Source: {}", args.spec.url));
+    // A local archive instead of a link: extract it.
+    let is_url = {
+        let l = args.spec.url.to_ascii_lowercase();
+        l.starts_with("http://") || l.starts_with("https://")
+    };
     let progress = Progress::default();
     let done = AtomicBool::new(false);
+    if !is_url && std::path::Path::new(&args.spec.url).is_file() {
+        if args.extract == ExtractMode::No {
+            eprintln!(
+                "error: {} is a local file; nothing to download",
+                args.spec.url
+            );
+            return ExitCode::from(2);
+        }
+        out.line(&format!("Extracting {}", args.spec.url));
+        let opts = rivet_core::extract::ExtractOptions {
+            overwrite: args.spec.overwrite,
+            writers: args.spec.extract_writers,
+            log_path: None,
+            tag: None,
+        };
+        let r = std::thread::scope(|s| {
+            if !args.silent {
+                s.spawn(|| progress_loop(&progress, &done, &out));
+            }
+            let r = rivet_core::extract::extract_file(
+                std::path::Path::new(&args.spec.url),
+                &args.spec.dest_dir,
+                &opts,
+                &progress,
+                &control,
+            );
+            done.store(true, Ordering::Relaxed);
+            r
+        });
+        out.end_progress();
+        let code = match r {
+            Ok(rep) => {
+                if !args.silent {
+                    print_extract_report(&rep, &args.spec.dest_dir, t0.elapsed().as_secs_f64());
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::from(exit_code(e.kind))
+            }
+        };
+        print_stats(args.stats, t0);
+        return code;
+    }
+
+    out.line(&format!("Source: {}", args.spec.url));
+    if args.spec.extract {
+        out.line(&format!(
+            "  extracting into {}{}",
+            args.spec.dest_dir.display(),
+            if args.spec.keep_archive {
+                " (keeping the archive)"
+            } else {
+                " while downloading"
+            }
+        ));
+    }
     let on_event = |e: Event| match e {
         Event::Host {
             host,
@@ -376,50 +493,7 @@ fn main() -> ExitCode {
 
     let result = std::thread::scope(|s| {
         if !args.silent {
-            s.spawn(|| {
-                let interval = if out.tty {
-                    Duration::from_millis(200)
-                } else {
-                    Duration::from_secs(5)
-                };
-                let mut last = (Instant::now(), 0u64);
-                let mut rate = 0.0f64;
-                while !done.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(100));
-                    let now = Instant::now();
-                    if now - last.0 < interval {
-                        continue;
-                    }
-                    let snap = progress.snapshot();
-                    let dt = (now - last.0).as_secs_f64();
-                    let inst = (snap.received.saturating_sub(last.1)) as f64 / dt;
-                    rate = if rate == 0.0 {
-                        inst
-                    } else {
-                        rate * 0.7 + inst * 0.3
-                    };
-                    last = (now, snap.received);
-                    if !matches!(snap.stage, Stage::Downloading | Stage::Retrying) {
-                        continue;
-                    }
-                    let line = match snap.total {
-                        Some(t) if t > 0 => {
-                            let eta = (t - snap.written.min(t)) as f64 / rate.max(1.0);
-                            format!(
-                                "  {:5.1}%  {} / {}  {}/s  ETA {}  [{} conn]",
-                                snap.written as f64 * 100.0 / t as f64,
-                                human(snap.written),
-                                human(t),
-                                human(rate as u64),
-                                fmt_eta(eta),
-                                snap.connections
-                            )
-                        }
-                        _ => format!("  {}  {}/s", human(snap.written), human(rate as u64)),
-                    };
-                    out.progress(&line);
-                }
-            });
+            s.spawn(|| progress_loop(&progress, &done, &out));
         }
         let r = download::download(&args.spec, &progress, &control, &on_event);
         done.store(true, Ordering::Relaxed);
@@ -438,20 +512,38 @@ fn main() -> ExitCode {
             if !args.silent {
                 let secs = o.elapsed.as_secs_f64().max(1e-6);
                 let fresh = o.bytes - o.resumed_from;
-                println!(
-                    "Saved {} ({}) in {:.2}s, avg {}/s, up to {} connection{}{}",
-                    o.path.display(),
-                    human(o.bytes),
-                    secs,
-                    human((fresh as f64 / secs) as u64),
+                let conns = format!(
+                    "up to {} connection{}",
                     o.peak_connections,
-                    if o.peak_connections == 1 { "" } else { "s" },
-                    if o.resumed_from > 0 {
-                        format!(" (resumed; {} this run)", human(fresh))
-                    } else {
-                        String::new()
-                    }
+                    if o.peak_connections == 1 { "" } else { "s" }
                 );
+                match &o.extracted {
+                    Some(rep) => {
+                        print_extract_report(rep, &args.spec.dest_dir, secs);
+                        println!(
+                            "Downloaded {} at {}/s, {conns}{}",
+                            human(o.bytes),
+                            human((fresh as f64 / secs) as u64),
+                            if args.spec.keep_archive {
+                                format!("; archive kept as {}", o.path.display())
+                            } else {
+                                "; no archive kept".to_string()
+                            }
+                        );
+                    }
+                    None => println!(
+                        "Saved {} ({}) in {:.2}s, avg {}/s, {conns}{}",
+                        o.path.display(),
+                        human(o.bytes),
+                        secs,
+                        human((fresh as f64 / secs) as u64),
+                        if o.resumed_from > 0 {
+                            format!(" (resumed; {} this run)", human(fresh))
+                        } else {
+                            String::new()
+                        }
+                    ),
+                }
                 if let Some((algo, d)) = &o.digest {
                     println!("{} OK: {}", algo.name(), to_hex(d));
                 }
@@ -463,7 +555,12 @@ fn main() -> ExitCode {
             ExitCode::from(exit_code(e.kind))
         }
     };
-    if args.stats {
+    print_stats(args.stats, t0);
+    code
+}
+
+fn print_stats(on: bool, t0: Instant) {
+    if on {
         let m = rivet_platform::process::memory_stats();
         eprintln!(
             "stats: wall {:.3}s, peak working set {}, peak private {}",
@@ -472,5 +569,100 @@ fn main() -> ExitCode {
             human(m.peak_private_bytes)
         );
     }
-    code
+}
+
+fn print_extract_report(
+    rep: &rivet_core::extract::ExtractReport,
+    dest: &std::path::Path,
+    secs: f64,
+) {
+    let s = &rep.stats;
+    let mut extra = Vec::new();
+    if s.skipped_resumed > 0 {
+        extra.push(format!(
+            "{} already done by an earlier run",
+            s.skipped_resumed
+        ));
+    }
+    if s.skipped_existing > 0 {
+        extra.push(format!("{} existing files left alone", s.skipped_existing));
+    }
+    println!(
+        "Extracted {} files and {} folders ({}) from {} into {} in {:.2}s{}",
+        s.files,
+        s.dirs,
+        human(s.bytes),
+        rep.format,
+        dest.display(),
+        secs.max(1e-6),
+        if extra.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", extra.join(", "))
+        }
+    );
+    for w in rep.warnings.iter().take(10) {
+        println!("  warning: {w}");
+    }
+    if rep.warnings.len() > 10 {
+        println!("  ... and {} more warnings", rep.warnings.len() - 10);
+    }
+}
+
+/// Live status line, at most 5 updates a second (every 5 s when not a terminal).
+fn progress_loop(progress: &Progress, done: &AtomicBool, out: &Out) {
+    let interval = if out.tty {
+        Duration::from_millis(200)
+    } else {
+        Duration::from_secs(5)
+    };
+    let mut last = (Instant::now(), 0u64);
+    let mut rate = 0.0f64;
+    while !done.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(100));
+        let now = Instant::now();
+        if now - last.0 < interval {
+            continue;
+        }
+        let snap = progress.snapshot();
+        let dt = (now - last.0).as_secs_f64();
+        let inst = (snap.received.saturating_sub(last.1)) as f64 / dt;
+        rate = if rate == 0.0 {
+            inst
+        } else {
+            rate * 0.7 + inst * 0.3
+        };
+        last = (now, snap.received);
+        if !matches!(
+            snap.stage,
+            Stage::Downloading | Stage::Retrying | Stage::Extracting
+        ) {
+            continue;
+        }
+        let done_bytes = snap.written.max(snap.consumed);
+        let mut line = match snap.total {
+            Some(t) if t > 0 && snap.received > 0 => {
+                let eta = (t - done_bytes.min(t)) as f64 / rate.max(1.0);
+                format!(
+                    "  {:5.1}%  {} / {}  {}/s  ETA {}  [{} conn]",
+                    done_bytes as f64 * 100.0 / t as f64,
+                    human(done_bytes),
+                    human(t),
+                    human(rate as u64),
+                    fmt_eta(eta),
+                    snap.connections
+                )
+            }
+            Some(t) if t > 0 => format!("  {:5.1}%", snap.consumed as f64 * 100.0 / t as f64),
+            _ => format!("  {}  {}/s", human(done_bytes), human(rate as u64)),
+        };
+        if snap.extracted_files > 0 || snap.stage == Stage::Extracting {
+            line.push_str(&format!(
+                "  | {} files, {} out",
+                snap.extracted_files,
+                human(snap.extracted_bytes)
+            ));
+        }
+        out.progress(&line);
+    }
 }

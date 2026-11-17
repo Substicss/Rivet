@@ -398,6 +398,79 @@ Known limits and trade-offs:
   `SetFileValidData` (admin only, approved for large unbuffered files)
   removes it. That arrives with the unbuffered writer.
 
+## 5c. Milestone (c): streaming extraction (built)
+
+* **One extraction engine, three inputs.** Every format reads its input
+  strictly front to back from a `BufRead`:
+  - the **Reassembler**: download buffers re-ordered in RAM, no archive on disk;
+  - the **FollowReader** (`--keep-archive`): the part file, read up to its
+    contiguous downloaded prefix;
+  - a plain local file.
+* **Streaming window.** Connections stay within
+  `[consumed, consumed + window)` (16 MiB by default). Segments are handed out
+  and split only inside the window, and a connection that reaches its edge
+  pauses (TCP backpressure) without counting as stalled. The buffer pool is
+  sized to `window/buf + window/min_split + 2·conns + 4`, so the connection
+  holding the next needed byte can always get a buffer (no deadlock). If the
+  extractor stops for any reason, it closes the pool, which releases every
+  paused connection.
+* **Formats:**
+  - zip: stored, deflate, zstd and xz entries; ZIP64; data descriptors;
+    CP437 and UTF-8 names; NTFS, Unix and DOS timestamps; self-extractor
+    prefixes.
+  - tar: ustar, GNU long names, pax, base-256 sizes, header checksums.
+  - gzip (multi-member), xz (multi-threaded decoder, 256 MiB threading memory
+    cap), zstd, and those three wrapping a tar or a single file.
+  - 7z: through `sevenz-rust2` (decode-only build), from a file.
+* **zip index first.** On a server with ranges, the end-of-central-directory
+  record and the central directory are fetched with range requests before
+  streaming. This makes stored entries with data descriptors streamable, and
+  gives up-front space checks and exact sizes and CRCs. Without ranges,
+  deflate entries still stream (self-terminating). Stored entries with
+  descriptors fail with a clear message suggesting `--keep-archive`.
+* **Output.** 4 writer threads create, write, close and timestamp files in
+  parallel (Defender scans on close). Files of 1 MiB or more are
+  preallocated. Directories are created as needed, and created ones are
+  tracked. Path safety: zip-slip, absolute paths, drive letters, ADS `:`,
+  dot-only components and the `.rivet` state folder are refused; reserved
+  device names are renamed. Case-only collisions are an error.
+* **Overwrite.** fail, skip or replace. Replacements go to `*.rivet-new` and
+  are renamed only after the whole job, including the archive hash check,
+  has succeeded.
+* **Resume.** An append-only log in `.rivet/<key>.done`, tagged with the
+  archive's size and ETag. `!path` marks ownership before a file's first
+  byte, and `size<TAB>path` marks it finished. A rerun skips finished files
+  of the same archive version and may overwrite its own partial files. A
+  different version means nothing is skipped and everything is rewritten.
+* **Integrity.** With `--sha256` and friends, the archive hash is computed on
+  the in-order stream and checked *before* commit. A mismatch rolls back
+  every extracted file. A damaged archive stops the download early and rolls
+  back.
+* **Size:** `rivet-cli.exe` went from 0.68 MiB to 1.36 MiB for all decoders
+  (budget 3 MiB).
+
+Known limits and trade-offs:
+* **7z isn't pipelined.** Its index is at the end and folders can be solid,
+  so it's downloaded to disk first and then extracted. A seekable reader that
+  blocks on not-yet-downloaded ranges, with the scheduler prioritising them,
+  would allow overlap later.
+* **Streaming resume re-downloads the archive** (finished files are
+  skipped, not re-written). Starting the download at the first unfinished
+  zip or tar entry is a possible optimisation. `--keep-archive` resumes
+  byte-exactly.
+* zlib-rs is used for all deflate, including small zip entries. libdeflate
+  (whole-buffer) is a possible later speed-up for small entries; it isn't
+  needed to keep up with the network today.
+* Not supported yet: ISO/UDF (moved to (h)), bzip2, lzma-in-zip,
+  encrypted archives, GNU sparse tar entries. Symlinks and hard links are
+  skipped with a warning.
+* Extracted files aren't fsynced individually, per the spec. After a power
+  loss (not a crash) the resume log can list files whose data never reached
+  the disk. Verify/repair (milestone (h)) will cover that.
+* xz archives made with very large dictionaries (`xz -9`: 64 MiB) need that
+  much decoder RAM, beyond the 64 MB active budget, because the format
+  requires it.
+
 ## 6. Build environment
 * Rust stable, `x86_64-pc-windows-msvc` target, with Visual Studio 2022 Build
   Tools (C++ x64 workload) for the linker and the C parts of the hash crates.

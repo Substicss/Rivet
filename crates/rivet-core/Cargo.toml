@@ -9,9 +9,17 @@ publish.workspace = true
 blake3 = "1.8.7"
 crc32fast = "1.5.5"
 crossbeam-channel = "0.5.17"
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 httparse = "1.10.1"
+liblzma = { version = "0.4.9", default-features = false, features = ["static", "parallel"] }
 rivet-platform = { path = "../rivet-platform" }
+sevenz-rust2 = { version = "0.25.0", default-features = false, features = ["deflate"] }
 sha2 = "0.11.1"
+zstd = { version = "0.14.4", default-features = false }
 
 [dev-dependencies]
+# Only for building test archives; the shipped exe uses the decode-only crate.
+sevenz-rust2 = { version = "0.25.0", default-features = false, features = ["compress", "util"] }
 rivet-testserver = { path = "../rivet-testserver" }
+tar = { version = "0.4.46", default-features = false }
+zip = { version = "9.6.1", default-features = false, features = ["deflate"] }
