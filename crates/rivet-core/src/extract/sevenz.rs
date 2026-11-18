@@ -86,6 +86,7 @@ pub fn extract_7z(
         control,
         progress,
     )?;
+    sink.set_check(opts.check);
     let mut warn = Vec::new();
     let result = (|| -> Result<()> {
         let f = std::fs::File::open(archive)

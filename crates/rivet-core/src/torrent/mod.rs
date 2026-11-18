@@ -80,6 +80,8 @@ pub struct TorrentSpec {
     pub seed: Option<Seed>,
     /// Give up on a magnet link when no peer sent the metadata by then.
     pub metadata_timeout: Duration,
+    /// Verify or repair an existing install (files are checked in place).
+    pub check: crate::extract::Check,
 }
 
 impl TorrentSpec {
@@ -101,6 +103,7 @@ impl TorrentSpec {
             listen: None,
             seed: None,
             metadata_timeout: Duration::from_secs(120),
+            check: crate::extract::Check::Off,
         }
     }
 
@@ -115,6 +118,7 @@ impl TorrentSpec {
             keep_archive: spec.keep_archive,
             extract_writers: spec.extract_writers,
             limits: spec.limits.clone(),
+            check: spec.check,
             ..Self::new(spec.url.clone(), spec.dest_dir.clone())
         }
     }
@@ -306,10 +310,10 @@ fn place_files(
                             ),
                         ));
                     }
-                    if full.exists() {
+                    if full.exists() && spec.check == crate::extract::Check::Off {
                         match spec.overwrite {
                             Overwrite::Replace => {}
-                            Overwrite::Skip => {
+                            Overwrite::Skip | Overwrite::Newer => {
                                 f.exists = true;
                                 f.selected = false;
                             }
@@ -686,6 +690,10 @@ impl Torrent {
             .iter()
             .enumerate()
             .map(|(i, f)| match &f.dest {
+                // Checking an install: read (and fix) the files in place.
+                Some(d) if spec.check != crate::extract::Check::Off => {
+                    Slot::new(d.clone(), Some(d.clone()), f.padding)
+                }
                 Some(d) => {
                     let mut p = d.clone().into_os_string();
                     p.push(PART_SUFFIX);
@@ -818,6 +826,7 @@ impl Ctx<'_> {
     fn xopts(&self) -> ExtractOptions {
         ExtractOptions {
             overwrite: self.spec.overwrite,
+            check: crate::extract::Check::Off,
             writers: self.spec.extract_writers,
             log_path: Some(self.scratch.join("extract.log")),
             tag: Some(self.plan.info_hash.clone()),
@@ -856,8 +865,23 @@ impl Ctx<'_> {
             trackers: (!trackers.is_empty()).then_some(trackers),
             disable_trackers: !spec.trackers,
             peer_limit: peer_limit(&spec.limits),
+            // Checking: start paused, so the report reflects what was on disk
+            // before anything is downloaded (repair unpauses right after).
+            paused: spec.check != crate::extract::Check::Off,
             ..Default::default()
         };
+        if spec.check != crate::extract::Check::Off && plan.archive.is_some() {
+            return Err(Error::new(
+                ErrorKind::Usage,
+                "Checking an install from a single-archive torrent isn't supported yet: keep the archive (--keep-archive) and verify against it",
+            ));
+        }
+        // Which files exist before the job (missing vs changed in a report).
+        let existed: Vec<bool> = plan
+            .files
+            .iter()
+            .map(|f| f.dest.as_ref().is_some_and(|d| d.exists()))
+            .collect();
         progress.total.store(plan.selected_bytes, Relaxed);
         progress.set_stage(Stage::Connecting);
         let resp = wait(
@@ -899,6 +923,8 @@ impl Ctx<'_> {
         };
         let mut rates = Rates::default();
         let mut live_seen = false;
+        // Verify / repair: what the start-up check found, per file.
+        let mut check_report: Option<crate::extract::out::SinkStats> = None;
         let mut peak_peers = 0u32;
         let mut resumed_from = 0u64;
         let mut downloaded = 0u64;
@@ -971,6 +997,47 @@ impl Ctx<'_> {
                     }
                     TorrentStatsState::Paused | TorrentStatsState::Error => {}
                 }
+                if spec.check != crate::extract::Check::Off
+                    && check_report.is_none()
+                    && matches!(
+                        st.state,
+                        TorrentStatsState::Live | TorrentStatsState::Paused
+                    )
+                {
+                    let mut r = crate::extract::out::SinkStats::default();
+                    for (i, f) in plan.files.iter().enumerate() {
+                        if !f.selected {
+                            continue;
+                        }
+                        let have = st.file_progress.get(i).copied().unwrap_or(0);
+                        if have >= f.len {
+                            r.checked_ok += 1;
+                            if let Some(d) = &f.dest {
+                                r.entries.push((d.clone(), f.len));
+                            }
+                        } else if existed[i] {
+                            r.changed.push(f.path.clone());
+                        } else {
+                            r.missing.push(f.path.clone());
+                        }
+                    }
+                    if spec.check == crate::extract::Check::Repair {
+                        r.repaired = (r.changed.len() + r.missing.len()) as u64;
+                    }
+                    check_report = Some(r);
+                    if spec.check == crate::extract::Check::Verify {
+                        break Ok(());
+                    }
+                    if let Err(e) = wait(
+                        self.rt,
+                        self.session.unpause(&handle),
+                        self.control,
+                        None,
+                        "Couldn't start the repair",
+                    ) {
+                        break Err(e);
+                    }
+                }
                 if let Some(l) = &st.live {
                     downloaded = l.snapshot.fetched_bytes;
                     progress.received.store(downloaded, Relaxed);
@@ -993,6 +1060,26 @@ impl Ctx<'_> {
             res.map(|_| report)
         })?;
 
+        if spec.check == crate::extract::Check::Verify {
+            return Ok(TorrentOutcome {
+                name: plan.name.clone(),
+                info_hash: plan.info_hash.clone(),
+                bytes: plan.selected_bytes,
+                downloaded: 0,
+                uploaded: 0,
+                resumed_from,
+                elapsed: t0.elapsed(),
+                files: 0,
+                peak_peers: 0,
+                seeded: None,
+                extracted: Some(ExtractReport {
+                    format: "torrent".into(),
+                    stats: check_report.unwrap_or_default(),
+                    warnings: Vec::new(),
+                }),
+                warnings: Vec::new(),
+            });
+        }
         let extracted = match (plan.archive, archive_id, extracted) {
             (Some(ArchiveKind::SevenZ), Some(id), _) => {
                 let path = self.files.slots[id].path();
@@ -1078,7 +1165,13 @@ impl Ctx<'_> {
             files: installed,
             peak_peers,
             seeded,
-            extracted,
+            extracted: extracted.or_else(|| {
+                check_report.map(|stats| ExtractReport {
+                    format: "torrent".into(),
+                    stats,
+                    warnings: Vec::new(),
+                })
+            }),
             warnings,
         })
     }

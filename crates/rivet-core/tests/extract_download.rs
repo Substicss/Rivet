@@ -394,3 +394,69 @@ fn cancelled_streaming_extraction_removes_everything() {
     assert_eq!(e.kind, ErrorKind::Cancelled);
     assert!(!dest.exists(), "{:?}", walk_files(&dest));
 }
+
+#[test]
+fn verify_a_remote_zip_without_downloading_it_and_repair_only_what_broke() {
+    let f = files(12, 200_000);
+    let archive = zip_of(&f, zip::CompressionMethod::Stored, false);
+    let total = archive.len() as u64;
+    let (srv, url) = serve("/v.zip", archive);
+    let dest = tmpdir("verify-remote");
+    let mut s = spec(&url, &dest);
+    s.extract = true;
+    run(&s).result.unwrap();
+    let before = srv.bytes_sent();
+
+    // Break two files.
+    let p = dest.join(&f[3].0);
+    let mut b = std::fs::read(&p).unwrap();
+    b[10] ^= 1;
+    std::fs::write(&p, b).unwrap();
+    std::fs::remove_file(dest.join(&f[7].0)).unwrap();
+
+    s.check = rivet_core::extract::Check::Verify;
+    let o = run(&s).result.unwrap();
+    let st = &o.extracted.as_ref().unwrap().stats;
+    assert_eq!(st.changed, [f[3].0.clone()]);
+    assert_eq!(st.missing, [f[7].0.clone()]);
+    let verify_cost = srv.bytes_sent() - before;
+    assert!(
+        verify_cost < total / 10,
+        "verify fetched {verify_cost} of {total} bytes"
+    );
+
+    s.check = rivet_core::extract::Check::Repair;
+    let mid = srv.bytes_sent();
+    let o = run(&s).result.unwrap();
+    assert_eq!(o.extracted.as_ref().unwrap().stats.repaired, 2);
+    let repair_cost = srv.bytes_sent() - mid;
+    assert!(
+        repair_cost < total / 2,
+        "repair fetched {repair_cost} of {total} bytes for 2 of 12 files"
+    );
+    check(&dest, &f);
+    no_leftovers(&dest);
+}
+
+#[test]
+fn picking_one_file_from_the_middle_of_a_remote_zip() {
+    // Regression: the extractor used to read the archive's first bytes to
+    // sniff the format, which are never downloaded when the first entry
+    // isn't picked.
+    let f = files(12, 200_000);
+    let archive = zip_of(&f, zip::CompressionMethod::Stored, false);
+    let total = archive.len() as u64;
+    let (srv, url) = serve("/w2.zip", archive);
+    let dest = tmpdir("pick-middle");
+    let mut s = spec(&url, &dest);
+    s.extract = true;
+    s.select.include = rivet_core::route::glob::parse_list(&f[7].0).unwrap();
+    run(&s).result.unwrap();
+    assert_eq!(std::fs::read(dest.join(&f[7].0)).unwrap(), f[7].1);
+    assert!(!dest.join(&f[0].0).exists());
+    assert!(
+        srv.bytes_sent() < total / 2,
+        "fetched {} of {total}",
+        srv.bytes_sent()
+    );
+}

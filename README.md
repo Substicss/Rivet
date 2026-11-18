@@ -7,19 +7,20 @@ with no temporary archive. It resumes after crashes and reboots and verifies
 everything as it goes. There is no browser engine and no runtime, just two
 small static executables.
 
-> **Status: milestone (g) of 8.** HTTP(S) downloads with resume, parallel
-> segments and mirrors; streaming extraction of zip, tar, tar.gz/xz/zst,
-> .gz/.xz/.zst and 7z; routing rules and a component picker; resource
-> limits and profiles; torrents and magnet links with file selection (full
-> build); the native GUI. Polish, presets and the rest follow in (h) (see
-> [DESIGN.md](DESIGN.md)).
+> **Status: milestone (h), part 1 of 4.** HTTP(S) downloads with resume,
+> parallel segments and mirrors; streaming extraction of zip, tar,
+> tar.gz/xz/zst, .gz/.xz/.zst and 7z; routing rules and a component picker;
+> resource limits and profiles; torrents and magnet links with file
+> selection (full build); the native GUI; presets, verify and repair, a job
+> queue and sleep/shut down when done. Post-install, auto-throttle and the
+> admin helper follow (see [DESIGN.md](DESIGN.md)).
 
 ## Executables
 
 | file | what | lite build | full build |
 |---|---|---|---|
-| `rivet.exe` | the app (GUI) | about 1.7 MiB | about 5.2 MiB |
-| `rivet-cli.exe` | console / silent / scripted use | about 1.6 MiB | about 5.0 MiB |
+| `rivet.exe` | the app (GUI) | about 1.8 MiB | about 5.3 MiB |
+| `rivet-cli.exe` | console / silent / scripted use | about 1.6 MiB | about 5.1 MiB |
 
 The **lite** build does HTTP(S) and archives. The **full** build adds
 BitTorrent and magnet links (through [librqbit](https://github.com/ikatson/rqbit)).
@@ -60,10 +61,58 @@ to install and press **Start**.
   until you press Enter.
 * **Pause** keeps what's downloaded (**Resume** continues); **Cancel**
   removes everything the job wrote. Closing the window pauses first.
+* **Add to queue** puts the looked-up source, with its options, routes,
+  limits and picks, in the queue; **Start** then runs the queue in order
+  (the **Queue** tab shows each job). **When done** can put the PC to sleep
+  or shut it down once everything succeeded.
+* **More** saves and loads presets, and verifies or repairs an existing
+  install (see below).
 
 For scripts: `rivet.exe <source> --dest <folder> --start --exit-when-done`
 runs a job and exits with the same codes as rivet-cli (the window doesn't
-take the keyboard focus).
+take the keyboard focus). `--preset FILE`, `--queue FILE`,
+`--then sleep|shutdown`, `--verify` and `--repair` work there too.
+
+## Presets, verify and repair, queues
+
+* **Presets** save routes, picks, options and limits as a small text file:
+
+  ```bash
+  rivet-cli --profile quiet --limit-down 20M --route "*.pak -> E:\Bulk" --save-preset game.rivet.toml
+  ```
+
+  ```bash
+  rivet-cli https://example.com/game.zip --dest D:\Games\Game --preset game.rivet.toml
+  ```
+
+  Flags on the command line override the preset. The file is plain TOML
+  (`limit_down = "20M"`, `routes = ['*.pak -> E:\Bulk']`), and a typo is
+  reported with its line number. Only limits that differ from the profile
+  are saved, so a preset behaves the same on another PC.
+* **Verify and repair** check an existing install against its source:
+
+  ```bash
+  rivet-cli https://example.com/game.zip --dest D:\Games\Game --verify
+  ```
+
+  ```bash
+  rivet-cli https://example.com/game.zip --dest D:\Games\Game --repair
+  ```
+
+  `--verify` lists missing and changed files, writes nothing, and exits 5 if
+  there are any. `--repair` fixes only those. For zips the check uses the
+  CRCs in the zip's index, so verifying a remote zip downloads almost
+  nothing and repair fetches only the broken files. Torrents are re-hashed
+  in place and only bad pieces are downloaded. A single file needs its hash
+  (`--sha256` etc.).
+* **Queue**: give several sources, or `--queue list.txt` (one per line), to
+  run them one after another with the same options. A failed job doesn't
+  stop the rest.
+* **When done**: `--then sleep` or `--then shutdown` after everything
+  succeeded. Shutting down gives a 60-second warning; `shutdown /a` cancels
+  it.
+* `--overwrite newer` replaces a file only if the source is newer (archive
+  timestamps, or the server's Last-Modified for a plain download).
 
 ## Usage (rivet-cli)
 
@@ -252,7 +301,7 @@ rivet-cli D:\game.torrent --dest D:\Games --include "*.exe;*.dll;data/**" --rout
   the download can resume, how many connections it may use, each mirror's
   status, the target path, overwrite behaviour and free space. It writes
   nothing.
-* `--overwrite fail|skip|replace` (default `fail`).
+* `--overwrite fail|skip|replace|newer` (default `fail`).
 * `--stats` prints wall time and the app's own peak RAM.
 * `rivet-cli --help` lists every option.
 
@@ -295,7 +344,7 @@ speed.
 cargo test --workspace
 ```
 
-This runs 196 tests (212 with
+This runs 213 tests (230 with
 `--features rivet-cli/torrent,rivet-core/torrent,rivet-gui/torrent` for the
 full build), most against a local HTTP server that can drop
 connections, stall, throttle each connection, limit concurrent connections,
@@ -337,6 +386,10 @@ redirect, return error statuses, and swap the file mid-download. Areas covered:
   checkbox tree and the limit sliders; and end-to-end runs of `rivet.exe`
   (local archive, HTTP with extraction, a plain file, error exit codes, and
   a start-up time and idle-memory probe), with window snapshots
+* presets (round trips, errors with line numbers, flags overriding them),
+  `--overwrite newer`, verify and repair for local zips, tar.gz, remote zips
+  (checking the bytes fetched), torrents and single files, the queue, and
+  sleep/shut down when done (as a dry run), in the CLI and the app
 
 **Smart App Control:** with SAC on, Windows blocks the unsigned executables
 Cargo produces (build scripts and test binaries) with "os error 4551". Build on

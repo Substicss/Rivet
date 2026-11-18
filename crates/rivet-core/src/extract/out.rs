@@ -58,9 +58,22 @@ struct Shared {
     items: Option<Arc<Items>>,
 }
 
+/// Comparing an existing file with the archive (verify / repair).
+struct Compare {
+    file: File,
+    path: PathBuf,
+    len: u64,
+    /// A difference was found.
+    bad: bool,
+    /// Repair: the file opened for writing once the first difference shows
+    /// up (the bytes before it are identical, so the rest is written in place).
+    write: Option<File>,
+}
+
 struct Cur {
     id: u64,
     item: Option<u32>,
+    compare: Option<Compare>,
     w: usize,
     buf: Option<AlignedBuf>,
     fill: usize,
@@ -73,6 +86,14 @@ struct Cur {
 
 #[derive(Debug, Default, Clone)]
 pub struct SinkStats {
+    /// Verify / repair: files on disk identical to the archive.
+    pub checked_ok: u64,
+    /// Verify / repair: files that were missing (archive paths).
+    pub missing: Vec<String>,
+    /// Verify / repair: files that differ from the archive.
+    pub changed: Vec<String>,
+    /// Repair: files rewritten.
+    pub repaired: u64,
     pub files: u64,
     pub dirs: u64,
     pub bytes: u64,
@@ -90,6 +111,36 @@ pub struct SinkStats {
     pub warnings: Vec<String>,
 }
 
+fn read_exact_at(f: &File, mut buf: &mut [u8], mut off: u64) -> io::Result<()> {
+    while !buf.is_empty() {
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_read(f, buf, off)?;
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::read_at(f, buf, off)?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        buf = &mut buf[n..];
+        off += n as u64;
+    }
+    Ok(())
+}
+
+fn write_all_at(f: &File, mut buf: &[u8], mut off: u64) -> io::Result<()> {
+    while !buf.is_empty() {
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_write(f, buf, off)?;
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::write_at(f, buf, off)?;
+        if n == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        buf = &buf[n..];
+        off += n as u64;
+    }
+    Ok(())
+}
+
 fn slash(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
@@ -98,6 +149,7 @@ pub struct OutputSink<'a> {
     root: PathBuf,
     router: Router,
     overwrite: Overwrite,
+    check: super::Check,
     control: &'a Control,
     progress: &'a Progress,
     pool: BufferPool,
@@ -229,6 +281,7 @@ impl<'a> OutputSink<'a> {
             root: root.to_path_buf(),
             router,
             overwrite,
+            check: super::Check::Off,
             control,
             progress,
             pool,
@@ -381,6 +434,7 @@ impl<'a> OutputSink<'a> {
                 self.cur = Some(Cur {
                     id: u64::MAX,
                     item,
+                    compare: None,
                     w: 0,
                     buf: None,
                     fill: 0,
@@ -395,6 +449,72 @@ impl<'a> OutputSink<'a> {
             p => p.full().unwrap(),
         };
         self.check_collision(key, rel, &full)?;
+        let mut force_replace = false;
+        if self.check != super::Check::Off {
+            let repair = self.check == super::Check::Repair;
+            let name = slash(rel);
+            match fs::metadata(&full) {
+                Ok(m) if m.is_file() && size.is_none_or(|s| s == m.len()) => {
+                    // Same size: compare byte for byte as the archive streams.
+                    let file = File::open(&full)
+                        .map_err(|e| Error::disk(format!("Couldn't read {}", full.display()), e))?;
+                    let item = self.item(rel, size, ItemStage::Extract);
+                    self.cur = Some(Cur {
+                        id: u64::MAX,
+                        item,
+                        compare: Some(Compare {
+                            file,
+                            path: full,
+                            len: m.len(),
+                            bad: false,
+                            write: None,
+                        }),
+                        w: 0,
+                        buf: None,
+                        fill: 0,
+                        written: 0,
+                        key: key.to_string(),
+                        rel: rel.to_path_buf(),
+                        mtime,
+                        discard: true,
+                    });
+                    return Ok(true);
+                }
+                Ok(m) if m.is_file() => {
+                    self.stats.changed.push(name);
+                    force_replace = true;
+                }
+                Ok(_) => {
+                    return Err(Error::new(
+                        ErrorKind::Exists,
+                        format!(
+                            "{} is a folder, but the archive has a file there",
+                            full.display()
+                        ),
+                    ));
+                }
+                Err(_) => self.stats.missing.push(name),
+            }
+            if !repair {
+                // Verify only: note it and read past the data.
+                let item = self.item(rel, size, ItemStage::Failed);
+                self.cur = Some(Cur {
+                    id: u64::MAX,
+                    item,
+                    compare: None,
+                    w: 0,
+                    buf: None,
+                    fill: 0,
+                    written: 0,
+                    key: key.to_string(),
+                    rel: rel.to_path_buf(),
+                    mtime,
+                    discard: true,
+                });
+                return Ok(false);
+            }
+            self.stats.repaired += 1;
+        }
         if let Some(parent) = full.parent() {
             let parent = parent.to_path_buf();
             self.ensure_dir(&parent)?;
@@ -428,7 +548,15 @@ impl<'a> OutputSink<'a> {
             } else if self.created_set.contains(&full) || ours_before.is_some() {
                 // Our own file (duplicate entry, or unfinished earlier): rewrite.
             } else {
-                match self.overwrite {
+                let policy = match self.overwrite {
+                    _ if force_replace => Overwrite::Replace,
+                    Overwrite::Newer if crate::download::source_newer(mtime, &full) => {
+                        Overwrite::Replace
+                    }
+                    Overwrite::Newer => Overwrite::Skip,
+                    p => p,
+                };
+                match policy {
                     Overwrite::Fail => {
                         return Err(Error::new(
                             ErrorKind::Exists,
@@ -442,7 +570,7 @@ impl<'a> OutputSink<'a> {
                         self.stats.skipped_existing += 1;
                         discard = true;
                     }
-                    Overwrite::Replace => {
+                    Overwrite::Replace | Overwrite::Newer => {
                         let mut t = full.clone().into_os_string();
                         t.push(NEW_SUFFIX);
                         target = PathBuf::from(t);
@@ -490,6 +618,7 @@ impl<'a> OutputSink<'a> {
         self.cur = Some(Cur {
             id,
             item,
+            compare: None,
             w,
             buf: None,
             fill: 0,
@@ -500,6 +629,11 @@ impl<'a> OutputSink<'a> {
             discard,
         });
         Ok(!discard)
+    }
+
+    /// Verify or repair files that already exist instead of installing.
+    pub fn set_check(&mut self, c: super::Check) {
+        self.check = c;
     }
 
     /// The per-file row for `rel` (when a UI keeps the table).
@@ -553,6 +687,27 @@ impl<'a> OutputSink<'a> {
         if let Some(c) = crc {
             c.update(&buf[cur.fill..cur.fill + n]);
         }
+        if let Some(cmp) = cur.compare.as_mut() {
+            let data = &buf[cur.fill..cur.fill + n];
+            let off = cur.written;
+            if !cmp.bad {
+                let mut on_disk = vec![0u8; n];
+                let same = off + n as u64 <= cmp.len
+                    && read_exact_at(&cmp.file, &mut on_disk, off).is_ok()
+                    && on_disk == data;
+                if !same {
+                    cmp.bad = true;
+                    self.stats.changed.push(slash(&cur.rel));
+                    if self.check == super::Check::Repair {
+                        cmp.write = Some(OpenOptions::new().write(true).open(&cmp.path)?);
+                        self.stats.repaired += 1;
+                    }
+                }
+            }
+            if let Some(w) = &cmp.write {
+                write_all_at(w, data, off)?;
+            }
+        }
         cur.fill += n;
         cur.written += n as u64;
         self.progress.extracted_bytes.fetch_add(n as u64, Relaxed);
@@ -584,7 +739,43 @@ impl<'a> OutputSink<'a> {
     pub fn end_file(&mut self) -> Result<u64> {
         self.flush_buf()
             .map_err(|e| Error::disk("Writing extracted data failed", e))?;
-        let cur = self.cur.take().expect("no open file");
+        let mut cur = self.cur.take().expect("no open file");
+        if let Some(mut cmp) = cur.compare.take() {
+            let name = slash(&cur.rel);
+            if !cmp.bad && cur.written != cmp.len {
+                // The file on disk is longer than the archive's copy.
+                cmp.bad = true;
+                self.stats.changed.push(name.clone());
+                if self.check == super::Check::Repair {
+                    cmp.write = Some(OpenOptions::new().write(true).open(&cmp.path).map_err(
+                        |e| Error::disk(format!("Couldn't repair {}", cmp.path.display()), e),
+                    )?);
+                    self.stats.repaired += 1;
+                }
+            }
+            if let Some(w) = &cmp.write {
+                w.set_len(cur.written).map_err(|e| {
+                    Error::disk(format!("Couldn't repair {}", cmp.path.display()), e)
+                })?;
+            }
+            if !cmp.bad {
+                self.stats.checked_ok += 1;
+            }
+            if let (Some(i), Some(items)) = (cur.item, &self.shared.items) {
+                let ok = !cmp.bad || cmp.write.is_some();
+                items.set_done(i, cur.written);
+                items.set_stage(
+                    i,
+                    if ok {
+                        ItemStage::Done
+                    } else {
+                        ItemStage::Failed
+                    },
+                );
+            }
+            self.stats.entries.push((cmp.path.clone(), cur.written));
+            return Ok(cur.written);
+        }
         if !cur.discard {
             let line = format!(
                 "{}\t{}\n",

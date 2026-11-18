@@ -448,3 +448,132 @@ fn torrent_end_to_end_with_plan_and_stats() {
 fn read_eq(p: &Path, c: &Content) -> bool {
     std::fs::read(p).map(|v| v == c.to_vec()).unwrap_or(false)
 }
+
+#[test]
+fn presets_save_and_load() {
+    let dir = tmpdir("preset");
+    let p = dir.join("t.rivet.toml");
+    std::fs::create_dir_all(&*dir).unwrap();
+    let o = cli(&[
+        "--profile",
+        "quiet",
+        "--limit-down",
+        "7M",
+        "--route",
+        "*.pak -> paks",
+        "--overwrite",
+        "newer",
+        "--save-preset",
+        d(&p),
+    ]);
+    assert!(o.status.success(), "{}", text(&o));
+    let saved = std::fs::read_to_string(&p).unwrap();
+    assert!(
+        saved.contains("limit_down = \"7M\"") && saved.contains("'quiet'"),
+        "{saved}"
+    );
+    assert!(
+        !saved.contains("threads"),
+        "only changes from the profile: {saved}"
+    );
+    // Loaded, and a flag on the command line still wins.
+    let (_srv, url) = server(Content::Generated { len: 1000, seed: 1 });
+    let o = cli(&[&url, "--preset", d(&p), "--overwrite", "skip", "--dry-run"]);
+    let t = text(&o);
+    assert!(o.status.success(), "{t}");
+    assert!(t.contains("will skip") || t.contains("Save as"), "{t}");
+    let bad = dir.join("bad.rivet.toml");
+    std::fs::write(&bad, "conections = 3\n").unwrap();
+    let o = cli(&[&url, "--preset", d(&bad), "--dry-run"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(
+        text(&o).contains("line 1") && text(&o).contains("conections"),
+        "{}",
+        text(&o)
+    );
+}
+
+#[test]
+fn queue_runs_every_source_then_the_after_action() {
+    let mut cfg = Config::default();
+    cfg.resources.insert(
+        "/a.bin".into(),
+        Resource::new(Content::Generated {
+            len: 300_000,
+            seed: 1,
+        }),
+    );
+    cfg.resources.insert(
+        "/b.bin".into(),
+        Resource::new(Content::Generated {
+            len: 200_000,
+            seed: 2,
+        }),
+    );
+    let srv = TestServer::start(cfg).unwrap();
+    let dir = tmpdir("queue");
+    std::fs::create_dir_all(&*dir).unwrap();
+    let list = dir.join("q.txt");
+    std::fs::write(&list, format!("# two files\n{}\n\n", srv.url("/b.bin"))).unwrap();
+    let run = |extra: &[&str]| {
+        Command::new(EXE)
+            .args([
+                srv.url("/a.bin").as_str(),
+                "--queue",
+                d(&list),
+                "--dest",
+                d(&dir),
+            ])
+            .args(extra)
+            .env("RIVET_POWER_DRY_RUN", "1")
+            .output()
+            .unwrap()
+    };
+    let o = run(&["--then", "shutdown"]);
+    let t = text(&o);
+    assert!(o.status.success(), "{t}");
+    assert!(t.contains("[1/2]") && t.contains("[2/2]"), "{t}");
+    assert!(t.contains("dry run: would shut the PC down"), "{t}");
+    assert_eq!(std::fs::metadata(dir.join("a.bin")).unwrap().len(), 300_000);
+    assert_eq!(std::fs::metadata(dir.join("b.bin")).unwrap().len(), 200_000);
+    // Second run: the files exist (overwrite policy: stop), so the jobs fail
+    // and the PC is left alone.
+    let o = run(&["--then", "shutdown"]);
+    let t = text(&o);
+    assert_eq!(o.status.code(), Some(6), "{t}");
+    assert!(!t.contains("would shut"), "{t}");
+    assert!(t.contains("some jobs failed"), "{t}");
+}
+
+#[test]
+fn verify_and_repair_exit_codes() {
+    let content = Content::Generated {
+        len: 400_000,
+        seed: 9,
+    };
+    let (_srv, url) = server(content.clone());
+    let dir = tmpdir("verify");
+    let sha = sha256_hex(&content);
+    // A single file is checked against its hash.
+    assert!(
+        cli(&[&url, "--dest", d(&dir), "--sha256", &sha, "-s"])
+            .status
+            .success()
+    );
+    let o = cli(&[&url, "--dest", d(&dir), "--sha256", &sha, "--verify"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(text(&o).contains("1 ok"), "{}", text(&o));
+    std::fs::write(dir.join("file.bin"), b"broken").unwrap();
+    let o = cli(&[&url, "--dest", d(&dir), "--sha256", &sha, "--verify"]);
+    assert_eq!(o.status.code(), Some(5), "{}", text(&o));
+    assert!(text(&o).contains("changed: file.bin"), "{}", text(&o));
+    let o = cli(&[&url, "--dest", d(&dir), "--sha256", &sha, "--repair"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(
+        std::fs::read(dir.join("file.bin")).unwrap(),
+        content.to_vec()
+    );
+    // Without a hash a single file can't be verified.
+    let o = cli(&[&url, "--dest", d(&dir), "--verify"]);
+    assert_eq!(o.status.code(), Some(2), "{}", text(&o));
+}

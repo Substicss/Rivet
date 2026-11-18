@@ -20,6 +20,7 @@ fn main() {
             "combase.dll",
             "secur32.dll",
             "crypt32.dll",
+            "powrprof.dll",
         ] {
             println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}");
         }

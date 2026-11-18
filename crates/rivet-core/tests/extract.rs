@@ -519,6 +519,41 @@ fn overwrite_policies() {
 }
 
 #[test]
+fn overwrite_newer_compares_entry_times() {
+    // zip entries made here are dated 1980-01-01.
+    let files = vec![
+        ("keep.txt".to_string(), b"from archive".to_vec()),
+        ("old.txt".to_string(), b"from archive".to_vec()),
+    ];
+    let z = make_zip(&files, zip::CompressionMethod::Stored, false);
+    let dest = tmpdir("ow-newer");
+    std::fs::create_dir_all(&*dest).unwrap();
+    std::fs::write(dest.join("keep.txt"), b"mine, newer").unwrap();
+    std::fs::write(dest.join("old.txt"), b"mine, older").unwrap();
+    // Older than the archive's entries.
+    std::fs::File::options()
+        .write(true)
+        .open(dest.join("old.txt"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    let o = ExtractOptions {
+        overwrite: Overwrite::Newer,
+        ..opts()
+    };
+    let r = run_bytes(&z, "n.zip", &dest, &o).unwrap();
+    assert_eq!(
+        std::fs::read(dest.join("keep.txt")).unwrap(),
+        b"mine, newer"
+    );
+    assert_eq!(
+        std::fs::read(dest.join("old.txt")).unwrap(),
+        b"from archive"
+    );
+    assert_eq!(r.stats.skipped_existing, 1);
+}
+
+#[test]
 fn replace_is_undone_when_a_later_entry_is_damaged() {
     let mut z = raw_zip(&[("a.txt", b"new a"), ("b.txt", b"new b")]);
     // Corrupt b.txt's data (last stored bytes before the central directory).
@@ -585,4 +620,96 @@ fn cancel_rolls_back_everything() {
     .unwrap_err();
     assert_eq!(e.kind, ErrorKind::Cancelled);
     assert_empty(&dest);
+}
+
+/// Damage an install: change one byte of `changed`, delete `missing`,
+/// append to `longer`.
+fn damage(dest: &Path, changed: &str, missing: &str, longer: Option<&str>) {
+    let p = dest.join(changed);
+    let mut b = std::fs::read(&p).unwrap();
+    let mid = b.len() / 2;
+    b[mid] ^= 0xff;
+    std::fs::write(&p, b).unwrap();
+    std::fs::remove_file(dest.join(missing)).unwrap();
+    if let Some(l) = longer {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dest.join(l))
+            .unwrap();
+        f.write_all(b"extra").unwrap();
+    }
+}
+
+fn check_opts(c: extract::Check) -> ExtractOptions {
+    ExtractOptions { check: c, ..opts() }
+}
+
+#[test]
+fn verify_and_repair_a_zip_install_from_its_index() {
+    let files = sample_files();
+    let z = make_zip(&files, zip::CompressionMethod::Deflated, false);
+    let dest = tmpdir("verify-zip");
+    let src = tmpdir("verify-zip-src");
+    std::fs::create_dir_all(&*src).unwrap();
+    let archive = src.join("pkg.zip");
+    std::fs::write(&archive, &z).unwrap();
+    let run = |c| {
+        extract::extract_file(
+            &archive,
+            &dest,
+            &check_opts(c),
+            &Progress::default(),
+            &Control::new(),
+        )
+    };
+    extract::extract_file(
+        &archive,
+        &dest,
+        &opts(),
+        &Progress::default(),
+        &Control::new(),
+    )
+    .unwrap();
+    let r = run(extract::Check::Verify).unwrap();
+    assert!(
+        r.stats.missing.is_empty() && r.stats.changed.is_empty(),
+        "{:?}",
+        r.stats
+    );
+    assert_eq!(r.stats.checked_ok, files.len() as u64);
+
+    damage(&dest, "bin/app.exe", "readme.txt", None);
+    let r = run(extract::Check::Verify).unwrap();
+    assert_eq!(r.stats.missing, ["readme.txt"]);
+    assert_eq!(r.stats.changed, ["bin/app.exe"]);
+    assert!(!dest.join("readme.txt").exists(), "verify writes nothing");
+
+    let r = run(extract::Check::Repair).unwrap();
+    assert_eq!(r.stats.repaired, 2);
+    check_tree(&dest, &files);
+    let r = run(extract::Check::Verify).unwrap();
+    assert_eq!(r.stats.checked_ok, files.len() as u64);
+}
+
+#[test]
+fn verify_and_repair_a_tar_gz_install_by_streaming() {
+    let files = sample_files();
+    let t = gz(&make_tar(&files));
+    let dest = tmpdir("verify-tgz");
+    run_bytes(&t, "p.tar.gz", &dest, &opts()).unwrap();
+    damage(&dest, "bin/lib/core.dll", "bin/app.exe", Some("readme.txt"));
+    let r = run_bytes(&t, "p.tar.gz", &dest, &check_opts(extract::Check::Verify)).unwrap();
+    let mut changed = r.stats.changed.clone();
+    changed.sort();
+    assert_eq!(changed, ["bin/lib/core.dll", "readme.txt"], "{:?}", r.stats);
+    assert_eq!(r.stats.missing, ["bin/app.exe"]);
+    assert!(!dest.join("bin/app.exe").exists());
+    let r = run_bytes(&t, "p.tar.gz", &dest, &check_opts(extract::Check::Repair)).unwrap();
+    assert_eq!(r.stats.repaired, 3);
+    check_tree(&dest, &files);
+    assert_eq!(
+        std::fs::metadata(dest.join("readme.txt")).unwrap().len(),
+        12,
+        "the longer file is cut back"
+    );
 }

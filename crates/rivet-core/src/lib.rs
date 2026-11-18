@@ -11,6 +11,7 @@ pub mod items;
 pub mod limits;
 pub mod names;
 pub mod pool;
+pub mod preset;
 pub mod progress;
 pub mod rangeset;
 pub mod route;

@@ -246,3 +246,122 @@ fn starts_fast_and_idles_small() {
     assert!(val("first_paint_ms") < 2000.0, "{text}");
     assert!(val("working_set") < 60.0 * 1048576.0, "{text}");
 }
+
+#[test]
+fn a_preset_sets_routes_and_options() {
+    let dir = tmpdir("preset");
+    let zip = dir.join("p.zip");
+    make_zip(&zip, 5);
+    let dest = dir.join("out");
+    let paks = dir.join("paks");
+    let preset = dir.join("t.rivet.toml");
+    std::fs::write(
+        &preset,
+        format!(
+            "routes = ['*.pak -> {}']\nexclude = ['app/docs/**']\noverwrite = 'replace'\nprofile = 'quiet'\n",
+            paks.display()
+        ),
+    )
+    .unwrap();
+    let code = gui(
+        &[
+            d(&zip),
+            "--dest",
+            d(&dest),
+            "--preset",
+            d(&preset),
+            "--start",
+            "--exit-when-done",
+        ],
+        Duration::from_secs(60),
+    );
+    assert_eq!(code, 0);
+    // Name patterns keep the folder path under the target.
+    assert!(paks.join("app/big1.pak").exists(), "routed by the preset");
+    assert!(!dest.join("app/big1.pak").exists());
+    assert!(
+        !dest.join("app/docs/readme.txt").exists(),
+        "excluded by the preset"
+    );
+    assert!(dest.join("app/data/00/f0.bin").exists());
+}
+
+#[test]
+fn a_queue_runs_in_order_then_the_after_action() {
+    let dir = tmpdir("queue");
+    let (z1, z2) = (dir.join("one.zip"), dir.join("two.zip"));
+    make_zip(&z1, 4);
+    make_zip(&z2, 7); // overlaps the first: replaced by the preset's policy
+    let list = dir.join("q.txt");
+    std::fs::write(
+        &list,
+        format!("{}\n# comment\n{}\n", z1.display(), z2.display()),
+    )
+    .unwrap();
+    let preset = dir.join("r.rivet.toml");
+    std::fs::write(&preset, "overwrite = 'replace'\n").unwrap();
+    let dest = dir.join("out");
+    let snap = dir.join("queue.bmp");
+    let mut c = Command::new(EXE)
+        .args([
+            "--queue",
+            d(&list),
+            "--dest",
+            d(&dest),
+            "--preset",
+            d(&preset),
+        ])
+        .args([
+            "--start",
+            "--exit-when-done",
+            "--then",
+            "shutdown",
+            "--tab",
+            "queue",
+            "--snapshot",
+            d(&snap),
+            "--snapshot-when",
+            "done",
+        ])
+        .env("RIVET_POWER_DRY_RUN", "1")
+        .spawn()
+        .unwrap();
+    let t0 = Instant::now();
+    let code = loop {
+        if let Some(s) = c.try_wait().unwrap() {
+            break s.code().unwrap_or(-1);
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "queue didn't finish"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(code, 0);
+    assert!(dest.join("app/data/06/f6.bin").exists(), "second job ran");
+    bmp_ok(&snap);
+    println!("snapshot: {}", snap.display());
+}
+
+#[test]
+fn verify_and_repair_from_the_app() {
+    let dir = tmpdir("check");
+    let zip = dir.join("p.zip");
+    let files = make_zip(&zip, 20);
+    let dest = dir.join("out");
+    let run = |extra: &[&str]| {
+        let mut a = vec![d(&zip), "--dest", d(&dest), "--start", "--exit-when-done"];
+        a.extend_from_slice(extra);
+        gui(&a, Duration::from_secs(60))
+    };
+    assert_eq!(run(&[]), 0);
+    std::fs::remove_file(dest.join(&files[3].0)).unwrap();
+    std::fs::write(dest.join(&files[5].0), b"damaged").unwrap();
+    assert_eq!(run(&["--verify"]), 5, "verify reports problems");
+    assert!(!dest.join(&files[3].0).exists(), "verify changes nothing");
+    assert_eq!(run(&["--repair"]), 0);
+    for (n, b) in &files {
+        assert_eq!(&std::fs::read(dest.join(n)).unwrap(), b, "{n}");
+    }
+    assert_eq!(run(&["--verify"]), 0, "clean after repair");
+}

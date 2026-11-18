@@ -5,6 +5,7 @@
 pub mod fs;
 pub mod limits;
 pub mod net;
+pub mod power;
 pub mod process;
 pub mod storage;
 pub mod time;

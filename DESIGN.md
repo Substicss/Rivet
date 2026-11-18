@@ -778,6 +778,68 @@ Known limits and trade-offs:
   helper for protected folders, installing from a folder, shutdown/sleep
   when done, and verify/repair.
 
+## 5h. Milestone (h), part 1: presets, verify/repair, queue, when done (built)
+
+(h) is built in four parts: 1) this; 2) post-install (uninstall manifest and
+Apps & Features entry, shortcuts, PATH, portable mode); 3) auto-throttle,
+schedules and the adaptive CPU mode; 4) the elevated helper, ISO/UDF, the
+Defender warning and opt-in exclusion, fast preallocation.
+
+* **Presets** (`rivet-core/src/preset.rs`): routes, picks (include/exclude),
+  options, profile and limits as a small TOML file (`*.rivet.toml`). A
+  hand-written reader and writer for the subset used (strings, numbers,
+  booleans, string lists, comments), so no TOML or serde dependency.
+  - Unknown keys are errors with the line number, so a typo can't silently
+    change a job.
+  - Saved limits are only what differs from the profile, so a preset behaves
+    the same on another PC.
+  - Windows paths are written as literal strings ('...'), so they read
+    naturally.
+  - CLI: `--preset FILE` is the starting point and every flag still wins;
+    `--save-preset FILE`. App: More > Save / Load preset, and `--preset`.
+    The app's checkbox picks are tied to one source and aren't saved.
+* **Overwrite "newer"**: replace only when the source is newer than the file
+  on disk. Archive entries compare their timestamps (2 s of slack for zip's
+  coarse times); plain downloads compare the server's `Last-Modified`
+  before anything is downloaded; torrents carry no times, so existing files
+  are kept. An "ask" policy isn't offered: it would mean a modal question
+  per file, which the spec rules out.
+* **Verify and repair** (`--verify`, `--repair`; app: More menu):
+  - Zips (local or remote): every file is checked against the size and
+    CRC-32 in the zip's index. Verifying a remote zip downloads only the
+    index; repair fetches only the broken entries.
+  - Other archive formats: the archive is streamed and compared byte for
+    byte with the files on disk. Repair rewrites a file from its first
+    differing byte (the bytes before it are identical) and trims files that
+    grew.
+  - Torrents: the files are checked in place by librqbit's start-up hashing
+    (the torrent is added paused, so the report reflects the disk before
+    any download); repair then downloads only the bad pieces. Pieces span
+    files, so a file sharing a piece with a damaged neighbour is listed too
+    (repair rewrites it with identical bytes). Single-archive torrents
+    aren't checked yet (their archive isn't kept by default).
+  - Single files: checked against the hash the user gives
+    (`--sha256`/`--blake3`/`--crc32`).
+  - Verify writes nothing and exits 5 when files are missing or changed.
+* **Job queue**: CLI: several sources, or `--queue FILE` (one per line).
+  App: "Add to queue" snapshots the source with its options, routes, limits
+  and picks; Start runs the queue in order; the Queue tab shows each job's
+  status. A job that fails doesn't stop the rest; Pause holds the queue.
+* **When done**: sleep or shut down after everything succeeded (CLI
+  `--then`, app dropdown, `--then` for scripts). Shut down uses Windows'
+  normal path with a 60-second warning (`shutdown /a` cancels it); nothing
+  happens after a failure. `RIVET_POWER_DRY_RUN` reports instead (tests).
+* **Fixed along the way**: picking files from the middle of a remote zip
+  failed ((d) bug): the extractor read the archive's first bytes to
+  recognise the format, which are never downloaded when the first entry
+  isn't picked. With a zip index the format is known, so it no longer reads
+  them. A regression test covers it.
+* **Testing**: preset round trips and error messages; "newer" for archives
+  and plain downloads; verify/repair for local zips, tar.gz (including a
+  file that grew), remote zips (bytes fetched are checked), torrents and
+  single files; the CLI queue with `--then` (dry run) and a failing job;
+  app end-to-end runs for presets, the queue and verify/repair.
+
 ## 6. Build environment
 * Rust stable, `x86_64-pc-windows-msvc` target, with Visual Studio 2022 Build
   Tools (C++ x64 workload) for the linker and the C parts of the hash crates.

@@ -82,6 +82,8 @@ pub struct PlanInfo {
 pub struct Outcome {
     pub summary: String,
     pub warnings: Vec<String>,
+    /// Verify found missing or changed files.
+    pub problems: bool,
 }
 
 pub enum Event {
@@ -399,7 +401,44 @@ fn plan_torrent(
 }
 
 fn outcome(summary: String, warnings: Vec<String>) -> Outcome {
-    Outcome { summary, warnings }
+    Outcome {
+        summary,
+        warnings,
+        problems: false,
+    }
+}
+
+/// The result of verify / repair, from the report's lists.
+fn check_outcome(rep: Option<&extract::ExtractReport>, check: extract::Check) -> Outcome {
+    let Some(rep) = rep else {
+        return outcome("Checked: nothing to compare".into(), Vec::new());
+    };
+    let s = &rep.stats;
+    let bad = s.missing.len() + s.changed.len();
+    let mut summary = format!(
+        "Checked {} files: {} ok, {} missing, {} changed",
+        s.checked_ok as usize + bad,
+        s.checked_ok,
+        s.missing.len(),
+        s.changed.len()
+    );
+    if check == extract::Check::Repair && bad > 0 {
+        summary.push_str(&format!("; repaired {}", s.repaired));
+    } else if check == extract::Check::Verify && bad > 0 {
+        summary.push_str(". More > Repair install fixes them");
+    }
+    let warnings = s
+        .missing
+        .iter()
+        .map(|p| format!("missing: {p}"))
+        .chain(s.changed.iter().map(|p| format!("changed: {p}")))
+        .take(50)
+        .collect();
+    Outcome {
+        summary,
+        warnings,
+        problems: check == extract::Check::Verify && bad > 0,
+    }
 }
 
 fn speed(bytes: u64, t0: Instant) -> String {
@@ -416,6 +455,9 @@ fn run_http(
     t0: Instant,
 ) -> Result<Outcome, Error> {
     let o = download::download(spec, progress, control, &|_| {})?;
+    if spec.check != extract::Check::Off {
+        return Ok(check_outcome(o.extracted.as_ref(), spec.check));
+    }
     if o.skipped {
         return Ok(outcome(
             format!("{} already exists; left alone", o.path.display()),
@@ -465,6 +507,7 @@ fn run_local(
 ) -> Result<Outcome, Error> {
     let opts = extract::ExtractOptions {
         overwrite: spec.overwrite,
+        check: spec.check,
         writers: spec.extract_writers,
         log_path: None,
         tag: None,
@@ -480,6 +523,9 @@ fn run_local(
         progress,
         control,
     )?;
+    if spec.check != extract::Check::Off {
+        return Ok(check_outcome(Some(&rep), spec.check));
+    }
     Ok(outcome(
         format!(
             "Installed {} files ({}) from {} in {:.1}s",
@@ -512,8 +558,12 @@ fn run_torrent(
         s.overwrite = spec.overwrite;
         s.keep_archive = spec.keep_archive;
         s.seed = spec.seed.clone();
+        s.check = spec.check;
     })?;
     let o = t.download(progress, control, &|_| {})?;
+    if spec.check != extract::Check::Off {
+        return Ok(check_outcome(o.extracted.as_ref(), spec.check));
+    }
     let mut summary = format!(
         "Downloaded {} ({}) in {:.1}s at {}, up to {} peers",
         o.name,

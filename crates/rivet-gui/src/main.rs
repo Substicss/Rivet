@@ -1,7 +1,9 @@
 //! rivet.exe: the native Windows GUI. Shares the engine with rivet-cli.
 //!
 //!   rivet.exe [SOURCE] [--dest DIR] [--start] [--exit-when-done]
-//!             [--theme light|dark] [--details] [--limits] [--tab files|pick|routes]
+//!             [--theme light|dark] [--details] [--limits] [--tab files|pick|routes|queue]
+//!             [--preset FILE.rivet.toml] [--queue FILE] [--then sleep|shutdown]
+//!             [--verify | --repair]
 //!             [--snapshot FILE.bmp [--snapshot-when planned|running|done]]
 //!
 //! SOURCE (a link, magnet link, .torrent or archive) can also be dropped on
@@ -37,6 +39,7 @@ fn parse_args() -> app::Args {
                 a.tab = match it.next().as_deref() {
                     Some("pick") => 1,
                     Some("routes") => 2,
+                    Some("queue") => 3,
                     _ => 0,
                 }
             }
@@ -48,6 +51,25 @@ fn parse_args() -> app::Args {
                 }
             }
             "--snapshot" => a.snapshot = it.next().map(Into::into),
+            "--preset" => a.preset = it.next().map(Into::into),
+            "--verify" => a.check = rivet_core::extract::Check::Verify,
+            "--repair" => a.check = rivet_core::extract::Check::Repair,
+            "--then" => {
+                a.then = it
+                    .next()
+                    .and_then(|v| rivet_platform::power::AfterJob::parse(&v))
+                    .unwrap_or(rivet_platform::power::AfterJob::Nothing)
+            }
+            "--queue" => {
+                if let Some(text) = it.next().and_then(|f| std::fs::read_to_string(f).ok()) {
+                    a.queue.extend(
+                        text.lines()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                            .map(String::from),
+                    );
+                }
+            }
             "--snapshot-when" => {
                 a.snapshot_when = match it.next().as_deref() {
                     Some("planned") => Some(app::When::Planned),

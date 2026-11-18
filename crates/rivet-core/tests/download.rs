@@ -510,6 +510,37 @@ fn overwrite_policies() {
 }
 
 #[test]
+fn overwrite_newer_uses_last_modified() {
+    // The test server says Last-Modified: Tue, 17 Nov 2026 12:00:00 GMT.
+    let content = Content::Generated {
+        len: 50_000,
+        seed: 4,
+    };
+    let (_srv, url) = server(Resource::new(content.clone()));
+    let dir = tmpdir("ow-newer");
+    std::fs::create_dir_all(&*dir).unwrap();
+    std::fs::write(dir.join("file.bin"), b"mine").unwrap();
+    let mut s = spec(&url, &dir);
+    s.overwrite = Overwrite::Newer;
+    // Written just now: newer than the server's copy, so it stays.
+    assert!(run(&s).result.unwrap().skipped);
+    assert_eq!(std::fs::read(dir.join("file.bin")).unwrap(), b"mine");
+    // Backdated to 2020: the server's copy is newer, so it is replaced.
+    std::fs::File::options()
+        .write(true)
+        .open(dir.join("file.bin"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_577_836_800))
+        .unwrap();
+    run(&s).result.unwrap();
+    assert_eq!(
+        std::fs::read(dir.join("file.bin")).unwrap(),
+        content.to_vec()
+    );
+    assert_clean(&dir);
+}
+
+#[test]
 fn empty_file() {
     let (_srv, url) = server(Resource::new(Content::Bytes(Arc::new(vec![]))));
     let dir = tmpdir("empty");

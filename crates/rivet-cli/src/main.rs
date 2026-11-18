@@ -18,6 +18,7 @@ USAGE:
     rivet-cli [OPTIONS] <URL> [--dest <DIR>]
     rivet-cli [OPTIONS] <ARCHIVE-FILE> --dest <DIR>     (extract a local archive)
     rivet-cli [OPTIONS] <MAGNET | .torrent> --dest <DIR> (full build only)
+    rivet-cli [OPTIONS] <SOURCE> <SOURCE>... --dest <DIR> (a queue: one after another)
 
 OPTIONS:
     -u, --url <URL>            Link to download (http:// or https://)
@@ -35,6 +36,11 @@ OPTIONS:
     -e, --exclude <PATS>       Don't install matching files (repeatable)
         --link                 Junction in --dest for each \"dir/**\" route (one folder view)
     -l, --list                 Show where every file would go (implies --dry-run)
+        --preset <FILE>        Load routes, picks, options and limits (flags still win)
+        --save-preset <FILE>   Save this command's settings as a preset (.rivet.toml)
+        --queue <FILE>         Add sources from a file, one per line (# for comments)
+        --then <ACTION>        sleep | shutdown after everything succeeded
+                               (shut down waits 60 s; cancel with: shutdown /a)
 
 TORRENTS (full build; --include/--exclude/--route pick and place the torrent's files):
         --no-dht               Don't use the DHT (only trackers and --peer)
@@ -65,8 +71,12 @@ LIMITS (sizes: 500K, 20M, 1.5G = bytes or bytes/s; all adjustable live):
         --sha256 <HEX>         Verify SHA-256 while downloading
         --blake3 <HEX>         Verify BLAKE3 while downloading
         --crc32 <HEX>          Verify CRC32 while downloading
-        --overwrite <POLICY>   fail | skip | replace   [default: fail]
+        --overwrite <POLICY>   fail | skip | replace | newer   [default: fail]
         --no-resume            Discard partial data from an earlier attempt
+        --verify               Check an existing install against the source; write
+                               nothing (exit 5 if files are missing or changed)
+        --repair               Like --verify, then fix only the missing or changed
+                               files (zips and torrents fetch just those)
     -n, --dry-run              Show the plan (host, size, target, free space); write nothing
     -s, --silent               No output except errors; use the exit code
         --stats                Print time and the app's own peak RAM at the end
@@ -86,7 +96,7 @@ EXIT CODES:
     5 hash mismatch     6 target exists   130 stopped by user   1 other
 ";
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum ExtractMode {
     Auto,
     Yes,
@@ -115,7 +125,7 @@ fn looks_like_archive(name: &str) -> bool {
 }
 
 /// Torrent-only settings (parsed in every build; used by the full one).
-#[derive(Default)]
+#[derive(Default, Clone)]
 #[cfg_attr(not(feature = "torrent"), allow(dead_code))]
 struct TorrentArgs {
     no_dht: bool,
@@ -127,9 +137,17 @@ struct TorrentArgs {
     seed_time: Option<Duration>,
 }
 
+#[derive(Clone)]
 struct Args {
     spec: DownloadSpec,
     torrent: Option<TorrentArgs>,
+    /// Every source, in order (more than one = a queue).
+    sources: Vec<String>,
+    /// Torrent settings, for queued torrent sources.
+    ta: TorrentArgs,
+    routed: bool,
+    /// After the last job succeeds.
+    then: rivet_platform::power::AfterJob,
     list: bool,
     profile: rivet_core::limits::Profile,
     extract: ExtractMode,
@@ -142,7 +160,9 @@ fn parse_args() -> Result<Option<Args>, String> {
     use lexopt::prelude::*;
     let mut p = lexopt::Parser::from_env();
     let mut url: Option<String> = None;
-    let mut dest: Option<PathBuf> = None;
+    let mut sources: Vec<String> = Vec::new();
+    let mut then = rivet_platform::power::AfterJob::Nothing;
+    let mut dest: Option<PathBuf>;
     let mut spec = DownloadSpec::new("", "");
     let (mut dry_run, mut silent, mut stats) = (false, false, false);
     let mut extract = ExtractMode::Auto;
@@ -155,6 +175,45 @@ fn parse_args() -> Result<Option<Args>, String> {
     let mut list = false;
     let mut expected: Option<Expected> = None;
     let mut ta = TorrentArgs::default();
+    // A preset is the starting point; every flag on the command line wins.
+    let mut save_preset: Option<PathBuf> = None;
+    let preset = {
+        let a: Vec<std::ffi::OsString> = std::env::args_os().collect();
+        match a
+            .iter()
+            .position(|x| x == "--preset")
+            .and_then(|i| a.get(i + 1))
+        {
+            Some(f) => {
+                rivet_core::preset::load(std::path::Path::new(f)).map_err(|e| e.to_string())?
+            }
+            None => rivet_core::preset::Preset::default(),
+        }
+    };
+    dest = preset.dest.clone();
+    if let Some(o) = preset.overwrite {
+        spec.overwrite = o;
+    }
+    match preset.extract {
+        Some(true) => extract = ExtractMode::Yes,
+        Some(false) => extract = ExtractMode::No,
+        None => {}
+    }
+    spec.keep_archive = preset.keep_archive.unwrap_or(false);
+    spec.link = preset.link.unwrap_or(false);
+    routes.extend(preset.routes.iter().cloned());
+    includes.extend(preset.include.iter().cloned());
+    excludes.extend(preset.exclude.iter().cloned());
+    if let Some(pr) = preset.profile {
+        profile = pr;
+    }
+    {
+        let lim = preset.limits.clone();
+        ov.push(Box::new(move |s| lim.apply(s)));
+    }
+    ta.no_dht = preset.dht == Some(false);
+    ta.seed = preset.seed.unwrap_or(false) || preset.seed_ratio.is_some();
+    ta.seed_ratio = preset.seed_ratio;
     fn val(p: &mut lexopt::Parser) -> Result<String, String> {
         p.value()
             .map_err(|e| e.to_string())?
@@ -176,9 +235,23 @@ fn parse_args() -> Result<Option<Args>, String> {
                 println!("rivet-cli {}", env!("CARGO_PKG_VERSION"));
                 return Ok(None);
             }
-            Short('u') | Long("url") => url = Some(val(&mut p)?),
-            Value(v) if url.is_none() => {
-                url = Some(v.into_string().map_err(|_| "URL is not valid Unicode")?)
+            Short('u') | Long("url") => sources.push(val(&mut p)?),
+            Value(v) => sources.push(v.into_string().map_err(|_| "URL is not valid Unicode")?),
+            Long("queue") => {
+                let f = val(&mut p)?;
+                let text = std::fs::read_to_string(&f)
+                    .map_err(|e| format!("couldn't read the queue file {f}: {e}"))?;
+                sources.extend(
+                    text.lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                        .map(String::from),
+                );
+            }
+            Long("then") => {
+                let v = val(&mut p)?;
+                then = rivet_platform::power::AfterJob::parse(&v)
+                    .ok_or(format!("--then must be sleep or shutdown (got \"{v}\")"))?;
             }
             Short('d') | Long("dest") => dest = Some(PathBuf::from(val(&mut p)?)),
             Short('o') | Long("out") => spec.file_name = Some(val(&mut p)?),
@@ -315,14 +388,17 @@ fn parse_args() -> Result<Option<Args>, String> {
                     "fail" => Overwrite::Fail,
                     "skip" => Overwrite::Skip,
                     "replace" => Overwrite::Replace,
+                    "newer" => Overwrite::Newer,
                     o => {
                         return Err(format!(
-                            "--overwrite must be fail, skip or replace (got \"{o}\")"
+                            "--overwrite must be fail, skip, replace or newer (got \"{o}\")"
                         ));
                     }
                 }
             }
             Long("no-resume") => spec.resume = false,
+            Long("verify") => spec.check = rivet_core::extract::Check::Verify,
+            Long("repair") => spec.check = rivet_core::extract::Check::Repair,
             Short('n') | Long("dry-run") => dry_run = true,
             Short('s') | Long("silent") => silent = true,
             Long("stats") => stats = true,
@@ -338,8 +414,54 @@ fn parse_args() -> Result<Option<Args>, String> {
             Long("recv-buffer") => {
                 spec.net.recv_buffer = Some(n::<usize>(&mut p, "--recv-buffer")? * 1024)
             }
+            Long("preset") => {
+                val(&mut p)?; // loaded before the other flags
+            }
+            Long("save-preset") => save_preset = Some(PathBuf::from(val(&mut p)?)),
             other => return Err(other.unexpected().to_string()),
         }
+    }
+    if let Some(path) = &save_preset {
+        let mut settings = profile.settings();
+        for f in &ov {
+            f(&mut settings);
+        }
+        if let Some(c) = explicit_conns {
+            settings.max_connections = c;
+        }
+        let pr = rivet_core::preset::Preset {
+            dest: dest
+                .as_ref()
+                .map(|d| std::path::absolute(d).unwrap_or(d.clone())),
+            overwrite: Some(spec.overwrite),
+            extract: match extract {
+                ExtractMode::Yes => Some(true),
+                ExtractMode::No => Some(false),
+                ExtractMode::Auto => None,
+            },
+            keep_archive: Some(spec.keep_archive),
+            link: Some(spec.link),
+            routes: routes.clone(),
+            include: includes.clone(),
+            exclude: excludes.clone(),
+            profile: Some(profile),
+            limits: rivet_core::preset::LimitOverrides::changed_from(
+                &profile.settings(),
+                &settings,
+            ),
+            dht: Some(!ta.no_dht),
+            seed: Some(ta.seed),
+            seed_ratio: ta.seed_ratio,
+        };
+        rivet_core::preset::save(path, &pr).map_err(|e| e.to_string())?;
+        eprintln!("Preset saved to {}", path.display());
+        if url.is_none() {
+            return Ok(None);
+        }
+    }
+    url = url.or_else(|| sources.first().cloned());
+    if sources.len() > 1 && spec.file_name.is_some() {
+        return Err("--out names one file; it can't be used with several sources".into());
     }
     let url = url.ok_or("no link given. Usage: rivet-cli <URL> --dest <DIR>  (see --help)")?;
     spec.url = url;
@@ -406,7 +528,11 @@ fn parse_args() -> Result<Option<Args>, String> {
     }
     Ok(Some(Args {
         spec,
-        torrent: is_torrent.then_some(ta),
+        torrent: is_torrent.then(|| ta.clone()),
+        sources,
+        ta,
+        routed,
+        then,
         list,
         profile,
         extract,
@@ -524,6 +650,7 @@ fn print_plan(p: &Plan, overwrite: Overwrite) {
             Overwrite::Fail => "  [EXISTS: will stop; use --overwrite]",
             Overwrite::Skip => "  [exists: will skip]",
             Overwrite::Replace => "  [exists: will replace]",
+            Overwrite::Newer => "  [exists: replaced only if the server's copy is newer]",
         }
     } else {
         ""
@@ -559,8 +686,39 @@ fn print_plan(p: &Plan, overwrite: Overwrite) {
     }
 }
 
+impl Args {
+    /// This job's settings for one queued source.
+    fn for_source(&self, src: &str) -> Result<Args, String> {
+        let mut a = self.clone();
+        a.spec.url = src.to_string();
+        let is_torrent = rivet_core::url::is_torrent_source(src);
+        let name = src
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("");
+        a.spec.extract = match self.extract {
+            ExtractMode::Yes => true,
+            ExtractMode::No => false,
+            ExtractMode::Auto => is_torrent || looks_like_archive(name),
+        };
+        if self.routed && !is_torrent {
+            if self.extract == ExtractMode::No {
+                return Err(
+                    "--route, --include, --exclude and --link need extraction (drop --no-extract)"
+                        .into(),
+                );
+            }
+            a.spec.extract = true;
+        }
+        a.torrent = is_torrent.then(|| self.ta.clone());
+        Ok(a)
+    }
+}
+
 fn main() -> ExitCode {
-    let t0 = Instant::now();
     let args = match parse_args() {
         Ok(Some(a)) => a,
         Ok(None) => return ExitCode::SUCCESS,
@@ -569,8 +727,59 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let control = CONTROL.get_or_init(|| Arc::new(Control::new())).clone();
     rivet_platform::process::on_console_interrupt(on_ctrl_c);
+    let control = CONTROL.get_or_init(|| Arc::new(Control::new())).clone();
+    let n = args.sources.len();
+    let mut first_failure: Option<ExitCode> = None;
+    for (i, src) in args.sources.iter().enumerate() {
+        if control.stopped().is_some() {
+            break;
+        }
+        let a = match args.for_source(src) {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("error: {e}");
+                first_failure.get_or_insert(ExitCode::from(2));
+                continue;
+            }
+        };
+        if n > 1 && !args.silent {
+            eprintln!("[{}/{n}] {src}", i + 1);
+        }
+        let code = run_one(a, &control, Instant::now());
+        if code != ExitCode::SUCCESS {
+            first_failure.get_or_insert(code);
+        }
+    }
+    if n > 1 && !args.silent {
+        eprintln!(
+            "Queue finished: {}",
+            if first_failure.is_none() {
+                "every job succeeded"
+            } else {
+                "some jobs failed (see above)"
+            }
+        );
+    }
+    match first_failure {
+        Some(code) => code,
+        None => {
+            if args.then != rivet_platform::power::AfterJob::Nothing && !args.dry_run {
+                match rivet_platform::power::perform(args.then) {
+                    Ok(m) => eprintln!("{m}"),
+                    Err(e) => eprintln!(
+                        "warning: couldn't {}: {e}",
+                        rivet_platform::power::describe(args.then)
+                    ),
+                }
+            }
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+fn run_one(args: Args, control: &Arc<Control>, t0: Instant) -> ExitCode {
+    let control = control.clone();
     let out = Out {
         tty: std::io::stderr().is_terminal(),
         silent: args.silent,
@@ -598,6 +807,7 @@ fn main() -> ExitCode {
         }
         let opts = rivet_core::extract::ExtractOptions {
             overwrite: args.spec.overwrite,
+            check: args.spec.check,
             writers: args.spec.extract_writers,
             log_path: None,
             tag: None,
@@ -639,6 +849,9 @@ fn main() -> ExitCode {
         });
         out.end_progress();
         let code = match r {
+            Ok(rep) if args.spec.check != rivet_core::extract::Check::Off => {
+                check_exit(Some(&rep), args.spec.check, args.silent)
+            }
             Ok(rep) => {
                 if !args.silent {
                     print_extract_report(&rep, &args.spec.dest_dir, t0.elapsed().as_secs_f64());
@@ -743,6 +956,9 @@ fn main() -> ExitCode {
     out.end_progress();
 
     let code = match result {
+        Ok(o) if args.spec.check != rivet_core::extract::Check::Off => {
+            check_exit(o.extracted.as_ref(), args.spec.check, args.silent)
+        }
         Ok(o) if o.skipped => {
             if !args.silent {
                 println!("Skipped: {} already exists", o.path.display());
@@ -798,6 +1014,50 @@ fn main() -> ExitCode {
     };
     print_stats(args.stats, t0);
     code
+}
+
+/// Print a verify / repair report. Verify exits 5 when something is missing
+/// or changed; repair exits 0 once it fixed them.
+fn check_exit(
+    rep: Option<&rivet_core::extract::ExtractReport>,
+    check: rivet_core::extract::Check,
+    silent: bool,
+) -> ExitCode {
+    let Some(rep) = rep else {
+        return ExitCode::SUCCESS;
+    };
+    let s = &rep.stats;
+    let bad = s.missing.len() + s.changed.len();
+    if !silent {
+        println!(
+            "Checked {} files: {} ok, {} missing, {} changed{}",
+            s.checked_ok as usize + bad,
+            s.checked_ok,
+            s.missing.len(),
+            s.changed.len(),
+            if check == rivet_core::extract::Check::Repair && bad > 0 {
+                format!("; repaired {}", s.repaired)
+            } else {
+                String::new()
+            }
+        );
+        for (label, list) in [("missing", &s.missing), ("changed", &s.changed)] {
+            for p in list.iter().take(20) {
+                println!("  {label}: {p}");
+            }
+            if list.len() > 20 {
+                println!("  ... and {} more {label}", list.len() - 20);
+            }
+        }
+        if check == rivet_core::extract::Check::Verify && bad > 0 {
+            println!("Run the same command with --repair to fix them.");
+        }
+    }
+    if check == rivet_core::extract::Check::Verify && bad > 0 {
+        ExitCode::from(5)
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 /// Dry run: what goes where, per target and per drive. Exit 4 if a drive
@@ -1278,6 +1538,9 @@ fn torrent_job(
     });
     out.end_progress();
     let code = match result {
+        Ok(o) if args.spec.check != rivet_core::extract::Check::Off => {
+            check_exit(o.extracted.as_ref(), args.spec.check, args.silent)
+        }
         Ok(o) => {
             if !args.silent {
                 let secs = o.elapsed.as_secs_f64().max(1e-6);

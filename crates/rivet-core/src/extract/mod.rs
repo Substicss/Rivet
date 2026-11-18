@@ -61,9 +61,22 @@ pub fn sniff(head: &[u8]) -> Format {
     }
 }
 
+/// Install normally, or check an existing install against the archive.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Check {
+    #[default]
+    Off,
+    /// Report missing and changed files; write nothing.
+    Verify,
+    /// Rewrite missing and changed files only.
+    Repair,
+}
+
 #[derive(Clone, Debug)]
 pub struct ExtractOptions {
     pub overwrite: Overwrite,
+    /// Verify or repair an existing install instead of installing.
+    pub check: Check,
     /// Parallel output writers (file create/close dominate small files).
     pub writers: usize,
     /// Append-only log of finished files, for resuming an interrupted job.
@@ -100,6 +113,7 @@ impl Default for ExtractOptions {
     fn default() -> Self {
         Self {
             overwrite: Overwrite::Fail,
+            check: Check::Off,
             writers: 4,
             log_path: None,
             tag: None,
@@ -325,6 +339,7 @@ pub fn extract_from(
         control,
         progress,
     )?;
+    sink.set_check(opts.check);
     if let Some(cd) = cd {
         let names: Vec<(String, u64)> = cd
             .iter()
@@ -388,9 +403,14 @@ fn run(
     warn: &mut Warnings,
     threads: usize,
 ) -> Result<String> {
-    let head = take_head(input, 512).map_err(io_err)?;
     // A known central directory means zip, even if something (a
-    // self-extractor stub) precedes the first entry.
+    // self-extractor stub) precedes the first entry. Don't read ahead then:
+    // when files are picked, the first bytes may never be downloaded.
+    let head = if cd.is_some() {
+        Vec::new()
+    } else {
+        take_head(input, 512).map_err(io_err)?
+    };
     let format = if cd.is_some() {
         Format::Zip
     } else {
@@ -489,6 +509,66 @@ fn single_file(r: &mut Counted, name: &str, sink: &mut OutputSink) -> Result<()>
     Ok(())
 }
 
+/// Check an install against a zip's central directory: every selected
+/// file's size and CRC-32. Returns the paths that are fine (lower-case, as
+/// [`crate::route::Selection::skip`] wants them) and the report.
+pub fn zip_check(
+    cd: &[CdEntry],
+    router: &crate::route::Router,
+    progress: &Progress,
+) -> (std::collections::HashSet<String>, out::SinkStats) {
+    let mut ok = std::collections::HashSet::new();
+    let mut st = out::SinkStats::default();
+    progress.set_stage(Stage::Verifying);
+    let mut buf = vec![0u8; 1 << 20];
+    for e in cd.iter().filter(|e| !e.dir && !e.symlink) {
+        let Some(sp) = path::safe_path(&e.name).ok().flatten() else {
+            continue;
+        };
+        let name = slash(&sp.rel);
+        let Some(full) = router.place(&name).full() else {
+            continue; // not selected
+        };
+        let good = match std::fs::File::open(&full) {
+            Err(_) => {
+                st.missing.push(name);
+                continue;
+            }
+            Ok(mut f) => {
+                let same_len = f.metadata().is_ok_and(|m| m.len() == e.usize);
+                same_len && {
+                    let mut h = crc32fast::Hasher::new();
+                    let mut read_ok = true;
+                    loop {
+                        match f.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                h.update(&buf[..n]);
+                                progress
+                                    .verified
+                                    .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            Err(_) => {
+                                read_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    read_ok && h.finalize() == e.crc
+                }
+            }
+        };
+        if good {
+            st.checked_ok += 1;
+            st.entries.push((full, e.usize));
+            ok.insert(name.to_lowercase());
+        } else {
+            st.changed.push(name);
+        }
+    }
+    (ok, st)
+}
+
 /// Extract a local archive file. Zips get their central directory read
 /// first (random access is free locally). 7z goes through [`sevenz`].
 pub fn extract_file(
@@ -525,6 +605,33 @@ pub fn extract_file(
         Format::Raw => read_central_directory(total, &mut ra).ok(),
         _ => None,
     };
+    if opts.check != Check::Off
+        && let Some(cd) = &cd
+    {
+        // Check against the zip's index (sizes and CRCs): nothing to unpack
+        // unless something is missing or changed.
+        let (ok, pre) = zip_check(cd, &opts.router(dest), progress);
+        let bad = pre.missing.len() + pre.changed.len();
+        if opts.check == Check::Verify || bad == 0 {
+            return Ok(ExtractReport {
+                format: "zip".into(),
+                stats: pre,
+                warnings: Vec::new(),
+            });
+        }
+        let mut fix = opts.clone();
+        fix.check = Check::Off;
+        fix.overwrite = Overwrite::Replace;
+        let mut skip = (*fix.select.skip).clone();
+        skip.extend(ok);
+        fix.select.skip = std::sync::Arc::new(skip);
+        let mut rep = extract_file(archive, dest, &fix, progress, control)?;
+        rep.stats.repaired = rep.stats.files;
+        rep.stats.checked_ok = pre.checked_ok;
+        rep.stats.missing = pre.missing;
+        rep.stats.changed = pre.changed;
+        return Ok(rep);
+    }
     progress
         .total
         .store(total, std::sync::atomic::Ordering::Relaxed);

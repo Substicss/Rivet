@@ -48,6 +48,20 @@ pub enum Overwrite {
     Fail,
     Skip,
     Replace,
+    /// Replace only when the source is newer than the file on disk (archive
+    /// entry times, or the server's Last-Modified); otherwise skip. Torrents
+    /// carry no times, so existing files are kept.
+    Newer,
+}
+
+/// Is `source` meaningfully newer than the file at `path`? Times within 2 s
+/// count as equal (zip stores times with 2 s precision).
+pub(crate) fn source_newer(source: Option<std::time::SystemTime>, path: &Path) -> bool {
+    let (Some(src), Ok(on_disk)) = (source, fs::metadata(path).and_then(|m| m.modified())) else {
+        return false;
+    };
+    src.duration_since(on_disk)
+        .is_ok_and(|d| d > std::time::Duration::from_secs(2))
 }
 
 #[derive(Clone, Debug)]
@@ -97,6 +111,8 @@ pub struct DownloadSpec {
     pub link: bool,
     /// Live resource limits (shared: change them while the job runs).
     pub limits: Arc<Limits>,
+    /// Verify or repair an existing install instead of installing.
+    pub check: crate::extract::Check,
 }
 
 /// RAM budget for I/O buffers when no limit is set.
@@ -130,6 +146,7 @@ impl DownloadSpec {
             select: Default::default(),
             link: false,
             limits: Arc::new(Limits::default()),
+            check: crate::extract::Check::Off,
         }
     }
 }
@@ -306,6 +323,8 @@ pub(crate) struct Accepted {
     pub total: Option<u64>,
     pub ranges: bool,
     pub validator: Validator,
+    /// The server's Last-Modified, for `--overwrite newer`.
+    pub last_modified: Option<std::time::SystemTime>,
     pub cd_name: Option<String>,
     pub final_url: Url,
 }
@@ -599,11 +618,15 @@ fn accept(
     let accept_ranges = resp
         .header("accept-ranges")
         .is_some_and(|v| v.eq_ignore_ascii_case("bytes"));
+    let last_modified = resp
+        .header("last-modified")
+        .and_then(crate::names::parse_http_date);
     let mk = |start, total, ranges| Accepted {
         start,
         total,
         ranges,
         validator: validator.clone(),
+        last_modified,
         cd_name: cd_name.clone(),
         final_url: url.clone(),
     };
@@ -805,6 +828,9 @@ pub fn download(
     for w in spec.limits.apply_os() {
         events(Event::Info(w));
     }
+    if spec.check != crate::extract::Check::Off && !spec.extract {
+        return check_single_file(spec, progress, control, events);
+    }
     let mut restarted = false;
     loop {
         match download_once(spec, progress, control, events) {
@@ -917,6 +943,7 @@ fn download_once(
             total: p.total,
             ranges: p.ranges,
             validator: p.validator.clone(),
+            last_modified: None,
             cd_name: None,
             final_url: Url::parse(&p.final_url).unwrap_or_else(|_| job.url.clone()),
         };
@@ -1018,8 +1045,15 @@ fn finish<'a>(
             ),
         ));
     }
+    let mut replace_ok = spec.overwrite == Overwrite::Replace;
     if final_path.exists() {
-        match spec.overwrite {
+        let policy = match spec.overwrite {
+            Overwrite::Newer if source_newer(acc.last_modified, &final_path) => Overwrite::Replace,
+            Overwrite::Newer => Overwrite::Skip,
+            p => p,
+        };
+        replace_ok = policy == Overwrite::Replace;
+        match policy {
             Overwrite::Fail => {
                 return Err(Error::new(
                     ErrorKind::Exists,
@@ -1044,7 +1078,7 @@ fn finish<'a>(
                     peak_buffer_bytes: 0,
                 });
             }
-            Overwrite::Replace => {}
+            Overwrite::Replace | Overwrite::Newer => {}
         }
     }
 
@@ -1374,7 +1408,7 @@ fn finish<'a>(
     file.sync_all()
         .map_err(|e| Error::disk(format!("Flushing {} failed", ppath.display()), e))?;
     drop(file);
-    if final_path.exists() && spec.overwrite != Overwrite::Replace {
+    if final_path.exists() && !replace_ok {
         return Err(Error::new(
             ErrorKind::Exists,
             format!(
@@ -1518,8 +1552,11 @@ fn prefetch_central_directory(
 fn extract_opts(spec: &DownloadSpec, tag: &str) -> crate::extract::ExtractOptions {
     crate::extract::ExtractOptions {
         overwrite: spec.overwrite,
+        check: spec.check,
         writers: spec.extract_writers,
-        log_path: Some(extract_log_path(&spec.dest_dir, &spec.url)),
+        // Checking an install keeps no resume log.
+        log_path: (spec.check == crate::extract::Check::Off)
+            .then(|| extract_log_path(&spec.dest_dir, &spec.url)),
         tag: Some(tag.to_string()),
         rules: spec.rules.clone(),
         select: spec.select.clone(),
@@ -1582,6 +1619,114 @@ fn run_follow_extract(
     )
 }
 
+/// The outcome of a check that needed no download.
+fn check_outcome(
+    spec: &DownloadSpec,
+    acc: &Accepted,
+    started: Instant,
+    stats: crate::extract::out::SinkStats,
+) -> Outcome {
+    Outcome {
+        path: spec.dest_dir.clone(),
+        bytes: 0,
+        elapsed: started.elapsed(),
+        resumed_from: 0,
+        digest: None,
+        final_url: acc.final_url.to_string(),
+        skipped: false,
+        peak_connections: 0,
+        extracted: Some(crate::extract::ExtractReport {
+            format: "zip".into(),
+            stats,
+            warnings: Vec::new(),
+        }),
+        peak_buffer_bytes: 0,
+    }
+}
+
+/// Verify or repair one plain file against the hash the user gave.
+fn check_single_file(
+    spec: &DownloadSpec,
+    progress: &Progress,
+    control: &Control,
+    events: &(dyn Fn(Event) + Sync),
+) -> Result<Outcome> {
+    let started = Instant::now();
+    let Some(exp) = &spec.expected else {
+        return Err(Error::new(
+            ErrorKind::Usage,
+            "To verify a single file, give its hash (--sha256, --blake3 or --crc32); archives and torrents are checked file by file",
+        ));
+    };
+    let name = spec.file_name.clone().unwrap_or_else(|| {
+        crate::names::sanitize_file_name(
+            spec.url
+                .split(['?', '#'])
+                .next()
+                .unwrap_or("")
+                .rsplit('/')
+                .next()
+                .unwrap_or(""),
+        )
+    });
+    let path = spec.dest_dir.join(&name);
+    let mut stats = crate::extract::out::SinkStats::default();
+    match fs::File::open(&path) {
+        Ok(mut f) => {
+            let mut h = crate::hash::Hasher::new(exp.algo);
+            let mut buf = vec![0u8; 1 << 20];
+            loop {
+                if let Some(r) = control.stopped() {
+                    return Err(stopped_error(r));
+                }
+                let n = std::io::Read::read(&mut f, &mut buf)
+                    .map_err(|e| Error::disk(format!("Couldn't read {}", path.display()), e))?;
+                if n == 0 {
+                    break;
+                }
+                h.update(&buf[..n]);
+                progress.verified.fetch_add(n as u64, Relaxed);
+            }
+            if h.finalize() == exp.digest {
+                stats.checked_ok = 1;
+            } else {
+                stats.changed.push(name.clone());
+            }
+        }
+        Err(_) => stats.missing.push(name.clone()),
+    }
+    if stats.checked_ok == 1 || spec.check == crate::extract::Check::Verify {
+        return Ok(Outcome {
+            path,
+            bytes: 0,
+            elapsed: started.elapsed(),
+            resumed_from: 0,
+            digest: None,
+            final_url: spec.url.clone(),
+            skipped: false,
+            peak_connections: 0,
+            extracted: Some(crate::extract::ExtractReport {
+                format: "file".into(),
+                stats,
+                warnings: Vec::new(),
+            }),
+            peak_buffer_bytes: 0,
+        });
+    }
+    let mut fix = spec.clone();
+    fix.check = crate::extract::Check::Off;
+    fix.overwrite = Overwrite::Replace;
+    fix.file_name = Some(name);
+    let mut o = download(&fix, progress, control, events)?;
+    stats.repaired = 1;
+    o.extracted = Some(crate::extract::ExtractReport {
+        format: "file".into(),
+        stats,
+        warnings: Vec::new(),
+    });
+    Ok(o)
+}
+
 /// Extract while downloading, with no archive on disk: network buffers go
 /// through the reassembler straight into the extractor.
 fn download_streaming(job: Job<'_>, created_dest: bool, started: Instant) -> Result<Outcome> {
@@ -1592,7 +1737,7 @@ fn download_streaming(job: Job<'_>, created_dest: bool, started: Instant) -> Res
     let mut attempts = 0u32;
     // Picking components from a zip: probe with one byte instead of opening
     // the whole file, since most of it may never be needed.
-    let picking = !spec.select.is_all()
+    let picking = (!spec.select.is_all() || spec.check != crate::extract::Check::Off)
         && spec
             .file_name
             .clone()
@@ -1623,6 +1768,43 @@ fn download_streaming(job: Job<'_>, created_dest: bool, started: Instant) -> Res
     }
     let tag = archive_tag(total, &acc.validator);
     let index = prefetch_central_directory(&job, &acc, &name);
+    if spec.check != crate::extract::Check::Off
+        && let Some((cd, _)) = &index
+    {
+        // The zip's index has every file's size and CRC: check the install
+        // against it without downloading anything.
+        let router = extract_opts(spec, "").router(dest);
+        let (ok, pre) = crate::extract::zip_check(cd, &router, progress);
+        let bad = pre.missing.len() + pre.changed.len();
+        if spec.check == crate::extract::Check::Verify || bad == 0 {
+            if created_dest {
+                let _ = fs::remove_dir(dest);
+            }
+            return Ok(check_outcome(spec, &acc, started, pre));
+        }
+        // Repair: download and rewrite only the bad files.
+        let mut fix = spec.clone();
+        fix.check = crate::extract::Check::Off;
+        fix.overwrite = Overwrite::Replace;
+        let mut skip = (*fix.select.skip).clone();
+        skip.extend(ok);
+        fix.select.skip = Arc::new(skip);
+        let job2 = Job {
+            spec: &fix,
+            url: job.url.clone(),
+            progress,
+            control,
+            events: job.events,
+        };
+        let mut o = download_streaming(job2, created_dest, started)?;
+        if let Some(rep) = o.extracted.as_mut() {
+            rep.stats.repaired = rep.stats.files;
+            rep.stats.checked_ok = pre.checked_ok;
+            rep.stats.missing = pre.missing;
+            rep.stats.changed = pre.changed;
+        }
+        return Ok(o);
+    }
 
     let max_conns = spec.max_connections.clamp(1, MAX_CONNECTIONS) as usize;
     let segmented = acc.ranges && max_conns > 1 && total.is_some_and(|t| t >= 2 * spec.min_split);

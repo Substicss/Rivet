@@ -603,3 +603,53 @@ fn picks_can_change_after_the_metadata_is_in() {
     t.download(&Progress::default(), &c, &|_| {}).unwrap();
     assert_eq!(tree(&dest), ["Game/bin/game.exe", "Game/readme.txt"]);
 }
+
+#[test]
+fn verify_and_repair_a_torrent_install_in_place() {
+    let base = tmpdir("verify-t");
+    let (root, files) = game(&base.join("src"));
+    let s = seed(&root, 16 * 1024);
+    let dest = base.join("dest");
+    let tf = s.torrent_file(&base);
+    run(spec(tf.to_str().unwrap(), &dest, s.addr)).unwrap();
+
+    let p = dest.join("Game/data/level1.pak");
+    let mut b = std::fs::read(&p).unwrap();
+    b[100_000] ^= 0xff;
+    std::fs::write(&p, b).unwrap();
+    std::fs::remove_file(dest.join("Game/readme.txt")).unwrap();
+
+    let mut sp = spec(tf.to_str().unwrap(), &dest, s.addr);
+    sp.check = rivet_core::extract::Check::Verify;
+    let o = run(sp).unwrap();
+    let st = &o.extracted.as_ref().unwrap().stats;
+    // Torrents check pieces, not files: level2.pak shares its last piece
+    // with the deleted readme.txt, so it can't be proven intact either.
+    assert!(
+        st.changed.contains(&"data/level1.pak".to_string()),
+        "{st:?}"
+    );
+    assert!(!st.changed.contains(&"bin/game.exe".to_string()), "{st:?}");
+    assert_eq!(st.missing, ["readme.txt"], "{st:?}");
+    assert_eq!(o.downloaded, 0, "verify downloads nothing");
+
+    let mut sp = spec(tf.to_str().unwrap(), &dest, s.addr);
+    sp.check = rivet_core::extract::Check::Repair;
+    let o = run(sp).unwrap();
+    let st = &o.extracted.as_ref().unwrap().stats;
+    assert!(
+        st.repaired >= 2,
+        "{st:?} downloaded {} resumed {}",
+        o.downloaded,
+        o.resumed_from
+    );
+    assert!(
+        o.downloaded < 120_000,
+        "repair fetched {} bytes",
+        o.downloaded
+    );
+    for (p, d) in &files {
+        assert_eq!(&std::fs::read(dest.join("Game").join(p)).unwrap(), d, "{p}");
+    }
+    assert!(!dest.join(".rivet").exists());
+}

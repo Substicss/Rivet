@@ -41,12 +41,42 @@ pub fn open_file(owner: HWND) -> Option<PathBuf> {
 }
 
 pub fn save_csv(owner: HWND, name: &str) -> Option<PathBuf> {
-    let f = filter(&["CSV (comma-separated)", "*.csv"]);
+    save_file(owner, name, "CSV (comma-separated)", "*.csv", "csv")
+}
+
+pub fn save_preset(owner: HWND) -> Option<PathBuf> {
+    save_file(
+        owner,
+        "my-install.rivet.toml",
+        "Rivet presets",
+        "*.rivet.toml;*.toml",
+        "toml",
+    )
+}
+
+pub fn open_preset(owner: HWND) -> Option<PathBuf> {
+    let f = filter(&["Rivet presets", "*.rivet.toml;*.toml", "All files", "*.*"]);
+    let mut buf = vec![0u16; 32768];
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: f.as_ptr(),
+        lpstrFile: buf.as_mut_ptr(),
+        nMaxFile: buf.len() as u32,
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    // SAFETY: the struct and buffers outlive the call.
+    (unsafe { GetOpenFileNameW(&mut ofn) } != 0).then(|| PathBuf::from(from_wide(&buf)))
+}
+
+fn save_file(owner: HWND, name: &str, label: &str, pattern: &str, ext: &str) -> Option<PathBuf> {
+    let f = filter(&[label, pattern]);
     let mut buf = vec![0u16; 32768];
     for (i, c) in name.encode_utf16().enumerate().take(buf.len() - 1) {
         buf[i] = c;
     }
-    let ext = wide("csv");
+    let ext = wide(ext);
     let mut ofn = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: owner,

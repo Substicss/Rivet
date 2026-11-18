@@ -50,6 +50,11 @@ const ID_START: u16 = 120;
 const ID_CANCEL: u16 = 121;
 const ID_DETAILS: u16 = 122;
 const ID_LIMITS: u16 = 123;
+const ID_PRESET: u16 = 124;
+const ID_QUEUE: u16 = 125;
+const ID_WHEN: u16 = 126;
+const ID_QUEUE_VIEW: u16 = 147;
+const ID_QUEUE_CLEAR: u16 = 148;
 const ID_TAB0: u16 = 130; // 130..=132
 const ID_FILTER: u16 = 140;
 const ID_LIST: u16 = 141;
@@ -101,6 +106,24 @@ enum Tab {
     Files,
     Pick,
     Layout,
+    Queue,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum QStatus {
+    Waiting,
+    Running,
+    Done(String),
+    Failed(String),
+}
+
+/// A job waiting in the queue: the source plus the options, routes, limits
+/// and picks it was added with.
+struct QJob {
+    source: String,
+    preset: rivet_core::preset::Preset,
+    skip: std::collections::HashSet<String>,
+    status: QStatus,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -124,6 +147,13 @@ pub struct Args {
     pub probe: Option<PathBuf>,
     /// Details tab to open: 0 files, 1 pick, 2 routes.
     pub tab: usize,
+    pub preset: Option<PathBuf>,
+    /// `--verify` / `--repair` (scripted checks).
+    pub check: rivet_core::extract::Check,
+    /// After everything succeeded.
+    pub then: rivet_platform::power::AfterJob,
+    /// Sources to queue (with the options given on the command line).
+    pub queue: Vec<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -166,8 +196,13 @@ struct Hw {
     cancel: HWND,
     details: HWND,
     limits: HWND,
+    preset: HWND,
+    queue: HWND,
+    when: HWND,
     // Panels: created the first time they open (keeps start-up fast).
-    tabs: Cell<[HWND; 3]>,
+    tabs: Cell<[HWND; 4]>,
+    queue_view: Cell<HWND>,
+    queue_clear: Cell<HWND>,
     filter: Cell<HWND>,
     list: Cell<HWND>,
     tree: Cell<HWND>,
@@ -246,6 +281,19 @@ pub struct App {
     marks: RefCell<Vec<(&'static str, f64)>>,
     snapped: Cell<bool>,
     routes_error: RefCell<Option<String>>,
+    /// Routes typed or loaded before the Details panel exists.
+    routes_text: RefCell<String>,
+    /// Include/exclude patterns from a loaded preset.
+    preset_select: RefCell<rivet_core::route::Selection>,
+    queue: RefCell<Vec<QJob>>,
+    /// The queued job running now.
+    queue_pos: Cell<Option<usize>>,
+    /// Start as soon as the plan is in (queued jobs).
+    autostart: Cell<bool>,
+    /// The running job verifies or repairs instead of installing.
+    check_mode: Cell<rivet_core::extract::Check>,
+    /// Picks to restore once a queued job's file list is in.
+    pending_skip: RefCell<Option<std::collections::HashSet<String>>>,
     peak_rate: Cell<[f64; 3]>,
 }
 
@@ -269,7 +317,9 @@ fn show(h: HWND, on: bool) {
         return;
     }
     // SAFETY: plain window call.
-    let visible = unsafe { IsWindowVisible(h) } != 0;
+    // The control's own flag: IsWindowVisible is false for every child
+    // while the main window itself is still hidden (during start-up).
+    let visible = unsafe { GetWindowLongPtrW(h, GWL_STYLE) } as u32 & WS_VISIBLE != 0;
     if visible == on {
         return;
     }
@@ -590,7 +640,12 @@ impl App {
             cancel: btn(ID_CANCEL, "&Cancel"),
             details: btn(ID_DETAILS, "Detai&ls"),
             limits: btn(ID_LIMITS, "Li&mits"),
-            tabs: Cell::new([std::ptr::null_mut(); 3]),
+            preset: btn(ID_PRESET, "&More"),
+            queue: btn(ID_QUEUE, "Add to &queue"),
+            when: combo(ID_WHEN),
+            tabs: Cell::new([std::ptr::null_mut(); 4]),
+            queue_view: Cell::new(std::ptr::null_mut()),
+            queue_clear: Cell::new(std::ptr::null_mut()),
             filter: Cell::new(std::ptr::null_mut()),
             list: Cell::new(std::ptr::null_mut()),
             tree: Cell::new(std::ptr::null_mut()),
@@ -618,6 +673,7 @@ impl App {
             tab: Cell::new(match args.tab {
                 1 => Tab::Pick,
                 2 => Tab::Layout,
+                3 => Tab::Queue,
                 _ => Tab::Files,
             }),
             details_open: Cell::new(args.details),
@@ -666,6 +722,13 @@ impl App {
             marks: RefCell::new(Vec::new()),
             snapped: Cell::new(false),
             routes_error: RefCell::new(None),
+            routes_text: RefCell::new(String::new()),
+            preset_select: RefCell::new(Default::default()),
+            queue: RefCell::new(Vec::new()),
+            queue_pos: Cell::new(None),
+            autostart: Cell::new(false),
+            check_mode: Cell::new(args.check),
+            pending_skip: RefCell::new(None),
             peak_rate: Cell::new([0.0; 3]),
             args,
         }
@@ -689,11 +752,30 @@ impl App {
             "If it exists: stop",
             "If it exists: skip",
             "If it exists: replace",
+            "If it exists: replace if newer",
         ] {
             let w = wide(p);
             send(h.overwrite, CB_ADDSTRING, 0, w.as_ptr() as isize);
         }
         send(h.overwrite, CB_SETCURSEL, 0, 0);
+        for p in [
+            "When done: stay on",
+            "When done: sleep",
+            "When done: shut down",
+        ] {
+            let w = wide(p);
+            send(h.when, CB_ADDSTRING, 0, w.as_ptr() as isize);
+        }
+        send(
+            h.when,
+            CB_SETCURSEL,
+            match self.args.then {
+                rivet_platform::power::AfterJob::Sleep => 1,
+                rivet_platform::power::AfterJob::Shutdown => 2,
+                rivet_platform::power::AfterJob::Nothing => 0,
+            },
+            0,
+        );
         self.mark("overwrite_ms");
         let cue = wide("https://..., magnet:?..., or a file path");
         send(h.source, EM_SETCUEBANNER, 1, cue.as_ptr() as isize);
@@ -717,6 +799,27 @@ impl App {
             ui::set_text(h.source, s);
         }
         self.suppress.set(false);
+        if let Some(p) = self.args.preset.clone() {
+            match rivet_core::preset::load(&p) {
+                Ok(pr) => self.apply_preset(&pr),
+                Err(e) => *self.message.borrow_mut() = (e.to_string(), Tone::Warn),
+            }
+        }
+        if !self.args.queue.is_empty() {
+            let preset = self.current_preset();
+            for src in &self.args.queue {
+                self.queue.borrow_mut().push(QJob {
+                    source: src.clone(),
+                    preset: preset.clone(),
+                    skip: Default::default(),
+                    status: QStatus::Waiting,
+                });
+            }
+            self.refresh_queue_view();
+            if self.args.start && src.is_none() {
+                self.next_job();
+            }
+        }
         if src.is_some() {
             self.request_plan();
         } else if let Some(c) = clipboard_link(h.main) {
@@ -760,7 +863,17 @@ impl App {
             btn(ID_TAB0, "Files"),
             btn(ID_TAB0 + 1, "Pick files"),
             btn(ID_TAB0 + 2, "Routes && layout"),
+            btn(ID_TAB0 + 3, "Queue"),
         ]);
+        h.queue_view.set(child(
+            "Edit",
+            "",
+            tab | ES_MULTILINE as u32 | ES_READONLY as u32 | WS_VSCROLL | ES_AUTOVSCROLL as u32,
+            WS_EX_CLIENTEDGE,
+            main,
+            ID_QUEUE_VIEW,
+        ));
+        h.queue_clear.set(btn(ID_QUEUE_CLEAR, "C&lear queue"));
         h.filter.set(child(
             "Edit",
             "",
@@ -845,6 +958,9 @@ impl App {
             );
         }
         send(h.routes.get(), EM_SETLIMITTEXT, 64 * 1024, 0);
+        self.suppress.set(true);
+        ui::set_text(h.routes.get(), &self.routes_text.borrow().clone());
+        self.suppress.set(false);
         let cue = wide("Filter files");
         send(h.filter.get(), EM_SETCUEBANNER, 1, cue.as_ptr() as isize);
         self.fonts_for_dpi();
@@ -990,6 +1106,11 @@ impl App {
             h.cancel,
             h.details,
             h.limits,
+            h.preset,
+            h.queue,
+            h.when,
+            h.queue_view.get(),
+            h.queue_clear.get(),
             h.filter.get(),
             h.list.get(),
             h.tree.get(),
@@ -1025,7 +1146,8 @@ impl App {
         for e in h.nums.get() {
             ui::theme(e, p.dark, "edit");
         }
-        for c in [h.profile, h.overwrite] {
+        ui::theme(h.queue_view.get(), p.dark, "edit");
+        for c in [h.profile, h.overwrite, h.when] {
             ui::theme(c, p.dark, "combo");
         }
         ui::theme(h.list.get(), p.dark, "list");
@@ -1152,16 +1274,17 @@ impl App {
         a.status = rect(m, y, w - 2 * m, s(40));
         y += s(46);
         let bh = s(40);
-        place(h.details, rect(m, y + (bh - row_h) / 2, s(96), row_h));
-        place(
-            h.limits,
-            rect(m + s(104), y + (bh - row_h) / 2, s(96), row_h),
-        );
-        place(h.start, rect(w - m - s(150), y, s(150), bh));
-        place(
-            h.cancel,
-            rect(w - m - s(150) - s(100), y + (bh - row_h) / 2, s(90), row_h),
-        );
+        // Left: panel and preset buttons, "when done". Right: Start, with
+        // Cancel (running) or Add to queue (looked up) in the same spot.
+        let by = y + (bh - row_h) / 2;
+        place(h.details, rect(m, by, s(90), row_h));
+        place(h.limits, rect(m + s(96), by, s(90), row_h));
+        place(h.preset, rect(m + s(192), by, s(90), row_h));
+        place(h.when, rect(m + s(288), by, s(150), s(200)));
+        let start_x = w - m - s(150);
+        place(h.start, rect(start_x, y, s(150), bh));
+        place(h.cancel, rect(start_x - s(120), by, s(112), row_h));
+        place(h.queue, rect(start_x - s(120), by, s(112), row_h));
         y += bh + s(14);
         a.panel_top = y;
 
@@ -1201,6 +1324,9 @@ impl App {
         show(h.tree.get(), pick);
         show(h.routes.get(), lay);
         show(h.layout.get(), lay);
+        let qt = det && tab == Tab::Queue;
+        show(h.queue_view.get(), qt);
+        show(h.queue_clear.get(), qt);
         if det {
             y += row_h + s(8);
             let bottom = cr.bottom - m;
@@ -1228,6 +1354,14 @@ impl App {
                 a.counts = rect(m, y, w - 2 * m, row_h);
                 y += row_h + s(4);
                 place(h.tree.get(), rect(m, y, w - 2 * m, (bottom - y).max(s(60))));
+            } else if qt {
+                a.counts = rect(m, y, w - 2 * m - s(130), row_h);
+                place(h.queue_clear.get(), rect(w - m - s(122), y, s(122), row_h));
+                y += row_h + s(6);
+                place(
+                    h.queue_view.get(),
+                    rect(m, y, w - 2 * m, (bottom - y).max(s(60))),
+                );
             } else {
                 a.counts = rect(m, y, w - 2 * m, row_h);
                 y += row_h + s(4);
@@ -1641,6 +1775,19 @@ impl App {
                 }
                 None => "The file list isn't known yet for this source.".into(),
             },
+            Tab::Queue => {
+                let q = self.queue.borrow();
+                let waiting = q.iter().filter(|j| j.status == QStatus::Waiting).count();
+                let failed = q
+                    .iter()
+                    .filter(|j| matches!(j.status, QStatus::Failed(_)))
+                    .count();
+                if q.is_empty() {
+                    "Empty. Look up a source, then press \"Add to queue\"; Start runs the queue in order.".into()
+                } else {
+                    format!("{} jobs: {waiting} waiting, {failed} failed. Jobs run one after another.", q.len())
+                }
+            }
             Tab::Layout => {
                 "Routes: one per line, e.g.  *.exe;*.dll -> C:\\Apps\\Game   or   assets/** -> D:\\Data. First match wins.".into()
             }
@@ -1760,7 +1907,7 @@ impl App {
             }
             return;
         }
-        let tab_idx = (ID_TAB0..ID_TAB0 + 3)
+        let tab_idx = (ID_TAB0..ID_TAB0 + 4)
             .contains(&id)
             .then(|| (id - ID_TAB0) as usize);
         if let Some(t) = tab_idx {
@@ -1816,6 +1963,7 @@ impl App {
             DeleteObject(pen as _);
         }
         let label = match id {
+            ID_PRESET => format!("{text} \u{25BE}"),
             ID_DETAILS => format!(
                 "{} {}",
                 text,
@@ -1878,6 +2026,7 @@ impl App {
         s.overwrite = match send(self.hw.overwrite, CB_GETCURSEL, 0, 0) {
             1 => Overwrite::Skip,
             2 => Overwrite::Replace,
+            3 => Overwrite::Newer,
             _ => Overwrite::Fail,
         };
         s.limits = self.limits.clone();
@@ -1886,7 +2035,11 @@ impl App {
             s.max_connections = mx;
             s.initial_connections = s.initial_connections.min(mx);
         }
-        let routes = ui::get_text(self.hw.routes.get());
+        let routes = if self.hw.routes.get().is_null() {
+            self.routes_text.borrow().clone()
+        } else {
+            ui::get_text(self.hw.routes.get())
+        };
         for line in routes
             .lines()
             .map(str::trim)
@@ -1894,6 +2047,11 @@ impl App {
         {
             s.rules
                 .push(Rule::parse(line, &dest).map_err(|e| format!("Route: {e}"))?);
+        }
+        {
+            let ps = self.preset_select.borrow();
+            s.select.include = ps.include.clone();
+            s.select.exclude = ps.exclude.clone();
         }
         if let Some(t) = self.tree.borrow().as_ref() {
             let skip = t.skip_set();
@@ -1906,9 +2064,16 @@ impl App {
 
     fn request(&self) -> Result<Request, String> {
         let t = self.toggles.get();
+        let mut spec = self.spec()?;
+        spec.check = self.check_mode.get();
+        if spec.check != rivet_core::extract::Check::Off
+            && job::kind_of(&spec.url) != Some(Kind::Http)
+        {
+            spec.extract = true;
+        }
         Ok(Request {
             generation: self.generation.get(),
-            spec: self.spec()?,
+            spec,
             torrent: TorrentOpts {
                 dht: t[3],
                 seed: t[4],
@@ -2045,13 +2210,23 @@ impl App {
             single = info.save_as.clone();
         }
         *self.plan.borrow_mut() = Some(info);
+        if let (Some(skip), Some(t)) = (
+            self.pending_skip.borrow_mut().take(),
+            self.tree.borrow_mut().as_mut(),
+        ) {
+            for i in 1..t.nodes.len() {
+                if skip.contains(&t.path(i).to_lowercase()) {
+                    t.set(i, false);
+                }
+            }
+        }
         self.st.set(St::Planned);
         self.reset_list(items, single);
         self.rebuild_tree();
         self.update_preview();
         self.update_controls();
         self.layout();
-        if self.args.start {
+        if self.autostart.replace(false) || (self.args.start && self.queue_pos.get().is_none()) {
             self.start();
         }
         self.maybe_snapshot(When::Planned);
@@ -2126,6 +2301,13 @@ impl App {
     }
 
     fn start(&self) {
+        if self.queue_pos.get().is_none() && self.queue_waiting() {
+            if self.st.get() == St::Planned && !ui::get_text(self.hw.source).trim().is_empty() {
+                self.add_to_queue();
+            }
+            self.next_job();
+            return;
+        }
         match self.st.get() {
             St::Planned | St::Paused | St::Failed => {}
             St::Done => {
@@ -2221,9 +2403,10 @@ impl App {
         self.tick(); // final numbers
         match res {
             Ok(o) => {
+                let problems = o.problems;
                 *self.outcome.borrow_mut() = Some(o);
                 self.st.set(St::Done);
-                self.exit_code.set(0);
+                self.exit_code.set(if problems { 5 } else { 0 });
                 if !self.args.exit_when_done && !self.details_open.get() {
                     self.details_open.set(true);
                     self.create_details();
@@ -2256,6 +2439,9 @@ impl App {
         }
         *self.run_control.borrow_mut() = None;
         *self.progress.borrow_mut() = None;
+        if self.args.check == rivet_core::extract::Check::Off {
+            self.check_mode.set(rivet_core::extract::Check::Off);
+        }
         self.update_controls();
         self.refresh_list(true);
         // Idle again: hand the job's memory back to Windows.
@@ -2265,13 +2451,170 @@ impl App {
             unsafe { DestroyWindow(self.hw.main) };
             return;
         }
+        if let Some(i) = self.queue_pos.get() {
+            let st = self.st.get();
+            if st == St::Paused {
+                // Resume continues this job, then the rest of the queue.
+                return;
+            }
+            let msg = match st {
+                St::Done => QStatus::Done(
+                    self.outcome
+                        .borrow()
+                        .as_ref()
+                        .map(|o| o.summary.clone())
+                        .unwrap_or_default(),
+                ),
+                _ => QStatus::Failed(self.message.borrow().0.clone()),
+            };
+            self.set_job_status(i, msg);
+            if self.next_job() {
+                return;
+            }
+        }
+        self.all_finished();
+    }
+
+    /// No job left to run: the after-action, a snapshot, exit for scripts.
+    fn all_finished(&self) {
+        let failed = self
+            .queue
+            .borrow()
+            .iter()
+            .any(|j| matches!(j.status, QStatus::Failed(_)));
+        let ok = self.exit_code.get() == 0 && !failed;
+        let then = match send(self.hw.when, CB_GETCURSEL, 0, 0) {
+            1 => rivet_platform::power::AfterJob::Sleep,
+            2 => rivet_platform::power::AfterJob::Shutdown,
+            _ => rivet_platform::power::AfterJob::Nothing,
+        };
+        if ok && then != rivet_platform::power::AfterJob::Nothing {
+            let m = match rivet_platform::power::perform(then) {
+                Ok(m) => (m, Tone::Strong),
+                Err(e) => (
+                    format!("Couldn't {}: {e}", rivet_platform::power::describe(then)),
+                    Tone::Warn,
+                ),
+            };
+            *self.message.borrow_mut() = m;
+            invalidate(self.hw.main, None);
+        }
         if self.args.snapshot_when == Some(When::Done) {
             self.snapshot();
         }
         if self.args.exit_when_done {
+            let code = if failed && self.exit_code.get() == 0 {
+                1
+            } else {
+                self.exit_code.get()
+            };
             // SAFETY: plain call.
-            unsafe { PostQuitMessage(self.exit_code.get()) };
+            unsafe { PostQuitMessage(code) };
         }
+    }
+
+    fn queue_waiting(&self) -> bool {
+        self.queue
+            .borrow()
+            .iter()
+            .any(|j| j.status == QStatus::Waiting)
+    }
+
+    /// Queue the current source with the current options and picks.
+    fn add_to_queue(&self) {
+        let source = ui::get_text(self.hw.source).trim().to_string();
+        if source.is_empty() {
+            return;
+        }
+        let skip = self
+            .tree
+            .borrow()
+            .as_ref()
+            .map(|t| t.skip_set())
+            .unwrap_or_default();
+        self.queue.borrow_mut().push(QJob {
+            source,
+            preset: self.current_preset(),
+            skip,
+            status: QStatus::Waiting,
+        });
+        self.suppress.set(true);
+        ui::set_text(self.hw.source, "");
+        self.suppress.set(false);
+        self.request_plan(); // back to empty
+        self.refresh_queue_view();
+        *self.message.borrow_mut() = (
+            format!(
+                "{} jobs in the queue. Add more, or press Start.",
+                self.queue.borrow().len()
+            ),
+            Tone::Normal,
+        );
+        self.update_controls();
+    }
+
+    /// Start the next waiting job. False when none is left.
+    fn next_job(&self) -> bool {
+        let next = self
+            .queue
+            .borrow()
+            .iter()
+            .position(|j| j.status == QStatus::Waiting);
+        let Some(i) = next else {
+            self.queue_pos.set(None);
+            self.refresh_queue_view();
+            return false;
+        };
+        self.queue_pos.set(Some(i));
+        self.set_job_status(i, QStatus::Running);
+        let (source, preset, skip) = {
+            let q = self.queue.borrow();
+            (q[i].source.clone(), q[i].preset.clone(), q[i].skip.clone())
+        };
+        self.apply_preset(&preset);
+        self.suppress.set(true);
+        ui::set_text(self.hw.source, &source);
+        self.suppress.set(false);
+        *self.pending_skip.borrow_mut() = (!skip.is_empty()).then_some(skip);
+        self.autostart.set(true);
+        self.request_plan();
+        true
+    }
+
+    fn set_job_status(&self, i: usize, s: QStatus) {
+        if let Some(j) = self.queue.borrow_mut().get_mut(i) {
+            j.status = s;
+        }
+        self.refresh_queue_view();
+    }
+
+    fn refresh_queue_view(&self) {
+        let text: String = self
+            .queue
+            .borrow()
+            .iter()
+            .enumerate()
+            .map(|(i, j)| {
+                let st = match &j.status {
+                    QStatus::Waiting => "waiting".to_string(),
+                    QStatus::Running => "running".to_string(),
+                    QStatus::Done(m) => format!("done: {m}"),
+                    QStatus::Failed(m) => format!("FAILED: {m}"),
+                };
+                format!("{}. {}\r\n    {st}\r\n", i + 1, j.source)
+            })
+            .collect();
+        self.suppress.set(true);
+        ui::set_text(self.hw.queue_view.get(), &text);
+        self.suppress.set(false);
+        let n = self.queue.borrow().len();
+        let label = if n == 0 {
+            "Queue".to_string()
+        } else {
+            format!("Queue ({n})")
+        };
+        ui::set_text(self.hw.tabs.get()[3], &label);
+        invalidate(self.hw.tabs.get()[3], None);
     }
 
     fn update_controls(&self) {
@@ -2288,11 +2631,13 @@ impl App {
         ui::set_text(h.start, label);
         enable(
             h.start,
-            matches!(
+            (matches!(
                 st,
                 St::Planned | St::Running | St::Paused | St::Done | St::Failed
-            ) && self.routes_error.borrow().is_none(),
+            ) || self.queue_waiting())
+                && self.routes_error.borrow().is_none(),
         );
+        show(h.queue, st == St::Planned && self.queue_pos.get().is_none());
         show(
             h.cancel,
             matches!(st, St::Running | St::Stopping | St::Paused | St::Planning),
@@ -2515,6 +2860,180 @@ impl App {
                 SW_SHOWNORMAL,
             );
         }
+    }
+
+    fn preset_menu(&self) {
+        // SAFETY: a temporary popup menu, destroyed before returning.
+        let cmd = unsafe {
+            let m = CreatePopupMenu();
+            let save = wide("&Save preset...");
+            let load = wide("&Load preset...");
+            let verify = wide("&Verify install (check files, change nothing)");
+            let repair = wide("&Repair install (fix missing or changed files)");
+            AppendMenuW(m, MF_STRING, 1, save.as_ptr());
+            AppendMenuW(m, MF_STRING, 2, load.as_ptr());
+            AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
+            let can_check = if self.st.get() == St::Planned {
+                MF_STRING
+            } else {
+                MF_STRING | MF_GRAYED
+            };
+            AppendMenuW(m, can_check, 3, verify.as_ptr());
+            AppendMenuW(m, can_check, 4, repair.as_ptr());
+            let mut r = rect(0, 0, 0, 0);
+            GetWindowRect(self.hw.preset, &mut r);
+            let c = TrackPopupMenu(
+                m,
+                TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
+                r.left,
+                r.bottom,
+                0,
+                self.hw.main,
+                std::ptr::null(),
+            );
+            DestroyMenu(m);
+            c
+        };
+        match cmd {
+            1 => self.save_preset(),
+            2 => self.load_preset(),
+            3 => self.run_check(rivet_core::extract::Check::Verify),
+            4 => self.run_check(rivet_core::extract::Check::Repair),
+            _ => {}
+        }
+    }
+
+    /// Verify or repair the install at the destination against the source.
+    fn run_check(&self, c: rivet_core::extract::Check) {
+        self.check_mode.set(c);
+        self.start();
+    }
+
+    /// The current options, routes and limits as a preset.
+    fn current_preset(&self) -> rivet_core::preset::Preset {
+        let t = self.toggles.get();
+        let dest = ui::get_text(self.hw.dest).trim().to_string();
+        let routes = if self.hw.routes.get().is_null() {
+            self.routes_text.borrow().clone()
+        } else {
+            ui::get_text(self.hw.routes.get())
+        };
+        let ps = self.preset_select.borrow();
+        let profile = self.profile.get();
+        let base = profile.unwrap_or(Profile::Balanced).settings();
+        rivet_core::preset::Preset {
+            dest: (!dest.is_empty()).then(|| PathBuf::from(dest)),
+            overwrite: Some(match send(self.hw.overwrite, CB_GETCURSEL, 0, 0) {
+                1 => Overwrite::Skip,
+                2 => Overwrite::Replace,
+                3 => Overwrite::Newer,
+                _ => Overwrite::Fail,
+            }),
+            extract: Some(t[0]),
+            keep_archive: Some(t[1]),
+            link: Some(t[2]),
+            routes: routes
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(String::from)
+                .collect(),
+            include: ps.include.iter().map(|g| g.as_str().to_string()).collect(),
+            exclude: ps.exclude.iter().map(|g| g.as_str().to_string()).collect(),
+            profile: Some(profile.unwrap_or(Profile::Balanced)),
+            limits: rivet_core::preset::LimitOverrides::changed_from(
+                &base,
+                &self.limits.settings(),
+            ),
+            dht: Some(t[3]),
+            seed: Some(t[4]),
+            seed_ratio: None,
+        }
+    }
+
+    fn save_preset(&self) {
+        let Some(path) = crate::dialogs::save_preset(self.hw.main) else {
+            return;
+        };
+        *self.message.borrow_mut() = match rivet_core::preset::save(&path, &self.current_preset()) {
+            Ok(()) => (format!("Preset saved to {}", path.display()), Tone::Normal),
+            Err(e) => (e.to_string(), Tone::Warn),
+        };
+        invalidate(self.hw.main, None);
+    }
+
+    fn load_preset(&self) {
+        let Some(path) = crate::dialogs::open_preset(self.hw.main) else {
+            return;
+        };
+        match rivet_core::preset::load(&path) {
+            Ok(p) => {
+                self.apply_preset(&p);
+                *self.message.borrow_mut() = (
+                    format!("Preset loaded from {}", path.display()),
+                    Tone::Normal,
+                );
+            }
+            Err(e) => *self.message.borrow_mut() = (e.to_string(), Tone::Warn),
+        }
+        invalidate(self.hw.main, None);
+    }
+
+    pub fn apply_preset(&self, p: &rivet_core::preset::Preset) {
+        let h = &self.hw;
+        self.suppress.set(true);
+        if let Some(d) = &p.dest {
+            ui::set_text(h.dest, &d.display().to_string());
+            self.dest_user_set.set(true);
+        }
+        if let Some(o) = p.overwrite {
+            let i = match o {
+                Overwrite::Fail => 0,
+                Overwrite::Skip => 1,
+                Overwrite::Replace => 2,
+                Overwrite::Newer => 3,
+            };
+            send(h.overwrite, CB_SETCURSEL, i, 0);
+        }
+        let mut t = self.toggles.get();
+        for (slot, v) in [
+            (0, p.extract),
+            (1, p.keep_archive),
+            (2, p.link),
+            (3, p.dht),
+            (4, p.seed),
+        ] {
+            if let Some(v) = v {
+                t[slot] = v;
+            }
+        }
+        self.toggles.set(t);
+        let routes = p.routes.join("\r\n");
+        *self.routes_text.borrow_mut() = routes.clone();
+        ui::set_text(h.routes.get(), &routes);
+        self.suppress.set(false);
+        let parse = |v: &[String]| -> Vec<rivet_core::route::glob::Glob> {
+            v.iter()
+                .filter_map(|x| rivet_core::route::glob::parse_list(x).ok())
+                .flatten()
+                .collect()
+        };
+        *self.preset_select.borrow_mut() = rivet_core::route::Selection {
+            include: parse(&p.include),
+            exclude: parse(&p.exclude),
+            ..Default::default()
+        };
+        let _ = self.limits.set(&p.settings());
+        self.profile.set(if p.limits == Default::default() {
+            p.profile.or(Some(Profile::Balanced))
+        } else {
+            None
+        });
+        self.sync_limits_ui();
+        for b in [h.extract, h.keep, h.link, h.dht, h.seed] {
+            invalidate(b, None);
+        }
+        self.request_plan();
     }
 
     fn export_csv(&self) {
@@ -3111,7 +3630,17 @@ fn handle(a: &'static App, h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LR
                         unsafe { SetTimer(h, TIMER_PLAN, 800, None) };
                     }
                 }
+                (ID_PRESET, BN_CLICKED) => a.preset_menu(),
+                (ID_QUEUE, BN_CLICKED) => a.add_to_queue(),
+                (ID_QUEUE_CLEAR, BN_CLICKED) => {
+                    a.queue
+                        .borrow_mut()
+                        .retain(|j| j.status == QStatus::Running);
+                    a.refresh_queue_view();
+                    a.update_controls();
+                }
                 (ID_ROUTES, EN_CHANGE) => {
+                    *a.routes_text.borrow_mut() = ui::get_text(hw.routes.get());
                     if !a.suppress.get() {
                         unsafe { SetTimer(h, TIMER_ROUTES, 300, None) };
                     }
@@ -3200,11 +3729,12 @@ fn handle(a: &'static App, h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LR
                     a.resize_window();
                     invalidate(hw.limits, None);
                 }
-                (i, BN_CLICKED) if (ID_TAB0..ID_TAB0 + 3).contains(&i) => {
+                (i, BN_CLICKED) if (ID_TAB0..ID_TAB0 + 4).contains(&i) => {
                     a.tab.set(match i - ID_TAB0 {
                         0 => Tab::Files,
                         1 => Tab::Pick,
-                        _ => Tab::Layout,
+                        2 => Tab::Layout,
+                        _ => Tab::Queue,
                     });
                     for t in hw.tabs.get() {
                         invalidate(t, None);
