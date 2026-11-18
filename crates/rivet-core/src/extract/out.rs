@@ -107,6 +107,8 @@ pub struct SinkStats {
     pub entries: Vec<(PathBuf, u64)>,
     /// Directory junctions created (link, target).
     pub links: Vec<(PathBuf, PathBuf)>,
+    /// Folders this job created (for an uninstall record).
+    pub created_dirs: Vec<PathBuf>,
     /// Non-fatal problems (e.g. a junction that couldn't be created).
     pub warnings: Vec<String>,
 }
@@ -847,6 +849,12 @@ impl<'a> OutputSink<'a> {
                 .map_err(|e| Error::disk(format!("Couldn't replace {}", fin.display()), e))?;
         }
         self.make_links();
+        let mut dirs = Vec::new();
+        if self.created_root {
+            dirs.push(self.root.clone());
+        }
+        dirs.extend(self.created_dirs.iter().cloned());
+        self.stats.created_dirs = dirs;
         *self.shared.log.lock().unwrap() = None;
         if let Some(lp) = &self.log_path {
             let _ = fs::remove_file(lp);

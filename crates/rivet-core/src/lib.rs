@@ -7,6 +7,7 @@ pub mod error;
 pub mod extract;
 pub mod hash;
 pub mod http;
+pub mod install;
 pub mod items;
 pub mod limits;
 pub mod names;

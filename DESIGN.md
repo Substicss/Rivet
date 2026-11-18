@@ -840,6 +840,57 @@ Defender warning and opt-in exclusion, fast preallocation.
   single files; the CLI queue with `--then` (dry run) and a failing job;
   app end-to-end runs for presets, the queue and verify/repair.
 
+## 5h, part 2: post-install (built)
+
+All opt-in. Without any of these options Rivet writes nothing outside the
+destination, as before.
+
+* **Install record** (`rivet-core/src/install.rs`): `<install>\.rivet\install.txt`
+  lists every file the install wrote (size and modification time), the
+  folders it created, shortcuts, PATH folders and the registry key. It is
+  plain text, one entry per line, and is what uninstalling works from.
+* **Uninstall** (`--uninstall RECORD`, or Apps & Features):
+  - Removes exactly the recorded files; a file whose size or time changed
+    since the install (a save game, an edited config) is kept and reported.
+  - Removes the shortcuts, the PATH entries, the Apps & Features entry,
+    then the folders the install created, if empty.
+  - The uninstaller is a copy of the Rivet exe that did the install
+    (`.rivet\uninstall.exe`); it can't delete itself while running, so it
+    copies itself to the temp folder, runs from there, and that copy
+    deletes itself afterwards.
+  - From Apps & Features, `rivet.exe` asks once ("Uninstall X?", the user
+    started it) and shows the result; `--quiet` (QuietUninstallString)
+    shows nothing. rivet-cli prints instead.
+* **Apps & Features entry**: per user (`HKCU\...\Uninstall\Rivet-<hash of
+  the folder>`), so no admin rights. Name, location, size, icon (the
+  shortcut program), no modify/repair buttons.
+* **Shortcuts**: Start Menu (the user's Programs folder) and desktop, as
+  real `.lnk` files through the shell's `IShellLink` COM interface (called
+  through its vtable; windows-sys has no COM wrappers). The program is
+  `--shortcut-target`, or the only `.exe` closest to the top of the install
+  (with several, Rivet asks the user to choose rather than guess).
+* **PATH**: folders of the install added to the user's PATH (`HKCU\Environment`,
+  kept as an expandable string), then a settings-change broadcast so new
+  terminals see it. Uninstall takes them off again.
+* **Portable mode**: refuses shortcuts, PATH, the Apps & Features entry, and
+  routes to folders outside the destination, before anything is downloaded.
+* **Run after install** (`--run`): only a command the user typed, started
+  through `cmd.exe` in the install folder, not waited for. Presets can't
+  hold one (an error says so), so a shared preset can never start a program.
+* **App**: an "After install" tab (name, shortcut program, Start Menu,
+  desktop, Apps & Features, portable, PATH folder, command). Its options are
+  part of presets (except the command) and of queued jobs.
+* **Testing without touching the system**: `RIVET_POSTINSTALL_SANDBOX=<dir>`
+  puts shortcuts in that folder and registry values under
+  `HKCU\Software\RivetSandbox` (removed by the tests). The CLI and app tests
+  install with every option, change a file, uninstall through the copied
+  uninstaller, and check that only the changed file remains and that the
+  shortcuts, PATH entry and Apps & Features entry are gone; another test
+  checks `--run`.
+* **Found along the way**: commands for `cmd.exe` must be passed verbatim
+  (`raw_arg`): Rust's quoting for normal programs garbled them, which first
+  left the temp uninstaller behind.
+
 ## 6. Build environment
 * Rust stable, `x86_64-pc-windows-msvc` target, with Visual Studio 2022 Build
   Tools (C++ x64 workload) for the linker and the C parts of the hash crates.

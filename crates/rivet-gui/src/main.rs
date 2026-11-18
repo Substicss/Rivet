@@ -1,9 +1,12 @@
 //! rivet.exe: the native Windows GUI. Shares the engine with rivet-cli.
 //!
 //!   rivet.exe [SOURCE] [--dest DIR] [--start] [--exit-when-done]
-//!             [--theme light|dark] [--details] [--limits] [--tab files|pick|routes|queue]
+//!             [--theme light|dark] [--details] [--limits] [--tab files|pick|routes|queue|after]
 //!             [--preset FILE.rivet.toml] [--queue FILE] [--then sleep|shutdown]
 //!             [--verify | --repair]
+//!             [--start-menu] [--desktop] [--uninstall-entry] [--portable]
+//!             [--name N] [--shortcut-target P] [--add-to-path DIR] [--run CMD]
+//!   rivet.exe --uninstall RECORD [--quiet]
 //!             [--snapshot FILE.bmp [--snapshot-when planned|running|done]]
 //!
 //! SOURCE (a link, magnet link, .torrent or archive) can also be dropped on
@@ -40,6 +43,7 @@ fn parse_args() -> app::Args {
                     Some("pick") => 1,
                     Some("routes") => 2,
                     Some("queue") => 3,
+                    Some("after") => 4,
                     _ => 0,
                 }
             }
@@ -52,6 +56,14 @@ fn parse_args() -> app::Args {
             }
             "--snapshot" => a.snapshot = it.next().map(Into::into),
             "--preset" => a.preset = it.next().map(Into::into),
+            "--name" => a.post.name = it.next(),
+            "--start-menu" => a.post.start_menu = true,
+            "--desktop" => a.post.desktop = true,
+            "--shortcut-target" => a.post.shortcut_target = it.next(),
+            "--add-to-path" => a.post.path_dirs.extend(it.next()),
+            "--uninstall-entry" => a.post.uninstall_entry = true,
+            "--portable" => a.post.portable = true,
+            "--run" => a.post.run = it.next(),
             "--verify" => a.check = rivet_core::extract::Check::Verify,
             "--repair" => a.check = rivet_core::extract::Check::Repair,
             "--then" => {
@@ -86,8 +98,91 @@ fn parse_args() -> app::Args {
     a
 }
 
+/// `rivet.exe --uninstall RECORD [--quiet]` (what Apps & Features runs).
+#[cfg(windows)]
+fn uninstall(argv: &[String]) -> i32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MessageBoxW,
+    };
+    let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let message = |text: &str, flags| {
+        let (t, c) = (w(text), w("Rivet"));
+        // SAFETY: valid NUL-terminated strings.
+        unsafe { MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), flags) }
+    };
+    let pos = argv.iter().position(|a| a == "--uninstall").unwrap();
+    let Some(record) = argv.get(pos + 1).map(std::path::PathBuf::from) else {
+        return 2;
+    };
+    let quiet = argv.iter().any(|a| a == "--quiet");
+    if !argv.iter().any(|a| a == "--from-temp") {
+        // Ask once (the user started this), then hand over to a temp copy
+        // that can delete this one.
+        if !quiet {
+            let name = std::fs::read_to_string(&record)
+                .ok()
+                .and_then(|t| rivet_core::install::Record::parse(&t).ok())
+                .map(|r| r.name)
+                .unwrap_or_else(|| "this program".into());
+            let q = format!(
+                "Uninstall {name}?\n\nThis removes the files it installed. Files that changed since (saves, settings) are kept."
+            );
+            if message(&q, MB_YESNO | MB_ICONQUESTION) != IDYES {
+                return 0;
+            }
+        }
+        let extra = ["--quiet", "--confirmed"];
+        match rivet_core::install::relaunch_from_temp(
+            &record,
+            if quiet { &extra[..1] } else { &extra[1..] },
+        ) {
+            Ok(true) => return 0,
+            Ok(false) => {}
+            Err(e) => {
+                if !quiet {
+                    message(&e.to_string(), MB_OK | MB_ICONWARNING);
+                }
+                return app::exit_code(e.kind);
+            }
+        }
+    }
+    let r = rivet_core::install::uninstall(&record);
+    if argv.iter().any(|a| a == "--from-temp") {
+        rivet_core::install::delete_self_later();
+    }
+    match r {
+        Ok(u) => {
+            if !quiet {
+                let mut t = format!("{} was uninstalled ({} files removed).", u.name, u.removed);
+                if !u.kept.is_empty() {
+                    t.push_str(&format!(
+                        "\n\nKept {} files that changed since the install, in {}.",
+                        u.kept.len(),
+                        u.kept[0]
+                            .parent()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default()
+                    ));
+                }
+                message(&t, MB_OK | MB_ICONINFORMATION);
+            }
+            0
+        }
+        Err(e) => {
+            if !quiet {
+                message(&e.to_string(), MB_OK | MB_ICONWARNING);
+            }
+            app::exit_code(e.kind)
+        }
+    }
+}
+
 #[cfg(windows)]
 fn main() {
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.iter().any(|a| a == "--uninstall") {
+        std::process::exit(uninstall(&argv));
+    }
     let code = app::run(parse_args());
     std::process::exit(code);
 }

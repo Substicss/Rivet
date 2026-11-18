@@ -2295,6 +2295,7 @@ dependencies = [
  "rivet-platform",
  "rivet-testserver",
  "tokio",
+ "zip",
 ]
 
 [[package]]

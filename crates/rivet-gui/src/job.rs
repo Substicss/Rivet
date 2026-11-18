@@ -50,6 +50,8 @@ pub struct Request {
     pub generation: u64,
     pub spec: DownloadSpec,
     pub torrent: TorrentOpts,
+    /// Shortcuts, PATH, Apps & Features... after a successful install.
+    pub post: rivet_core::install::PostInstall,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +86,8 @@ pub struct Outcome {
     pub warnings: Vec<String>,
     /// Verify found missing or changed files.
     pub problems: bool,
+    /// What the install wrote (for post-install steps).
+    pub installed: Option<rivet_core::install::Installed>,
 }
 
 pub enum Event {
@@ -178,6 +182,12 @@ fn run(rx: Receiver<Cmd>, events: Arc<Mutex<VecDeque<Event>>>, notify: impl Fn()
                 {
                     items.fail_unfinished();
                 }
+                let res = res.map(|mut o| {
+                    if !r.post.is_empty() && r.spec.check == extract::Check::Off {
+                        post_install(&r.post, &mut o);
+                    }
+                    o
+                });
                 push(Event::Finished(generation, res));
             }
         }
@@ -405,6 +415,52 @@ fn outcome(summary: String, warnings: Vec<String>) -> Outcome {
         summary,
         warnings,
         problems: false,
+        installed: None,
+    }
+}
+
+fn installed(
+    spec: &DownloadSpec,
+    files: Vec<(PathBuf, u64)>,
+    dirs: Vec<PathBuf>,
+) -> rivet_core::install::Installed {
+    rivet_core::install::Installed {
+        source: spec.url.clone(),
+        root: spec.dest_dir.clone(),
+        files,
+        dirs,
+    }
+}
+
+/// Run the post-install steps and add what they did to the outcome.
+fn post_install(post: &rivet_core::install::PostInstall, o: &mut Outcome) {
+    let Some(inst) = o.installed.take() else {
+        return;
+    };
+    let exe = std::env::current_exe().unwrap_or_default();
+    match rivet_core::install::finish(post, &inst, &exe) {
+        Ok(f) => {
+            let mut notes = Vec::new();
+            if !f.shortcuts.is_empty() {
+                notes.push(format!("{} shortcut(s)", f.shortcuts.len()));
+            }
+            if !f.path_added.is_empty() {
+                notes.push("added to PATH".to_string());
+            }
+            if f.entry.is_some() {
+                notes.push("in Apps & Features".to_string());
+            }
+            if let Some(c) = &f.ran {
+                notes.push(format!("started \"{c}\""));
+            }
+            if !notes.is_empty() {
+                o.summary.push_str(&format!("; {}", notes.join(", ")));
+            }
+            o.warnings.extend(f.warnings);
+        }
+        Err(e) => o
+            .warnings
+            .insert(0, format!("installed, but a post-install step failed: {e}")),
     }
 }
 
@@ -438,6 +494,7 @@ fn check_outcome(rep: Option<&extract::ExtractReport>, check: extract::Check) ->
         summary,
         warnings,
         problems: check == extract::Check::Verify && bad > 0,
+        installed: None,
     }
 }
 
@@ -496,7 +553,16 @@ fn run_http(
             Vec::new(),
         ),
     };
-    Ok(outcome(summary, warnings))
+    let mut out = outcome(summary, warnings);
+    out.installed = Some(match &o.extracted {
+        Some(rep) => installed(
+            spec,
+            rep.stats.entries.clone(),
+            rep.stats.created_dirs.clone(),
+        ),
+        None => installed(spec, vec![(o.path.clone(), o.bytes)], Vec::new()),
+    });
+    Ok(out)
 }
 
 fn run_local(
@@ -526,7 +592,7 @@ fn run_local(
     if spec.check != extract::Check::Off {
         return Ok(check_outcome(Some(&rep), spec.check));
     }
-    Ok(outcome(
+    let mut out = outcome(
         format!(
             "Installed {} files ({}) from {} in {:.1}s",
             rep.stats.files,
@@ -539,7 +605,13 @@ fn run_local(
             .chain(&rep.stats.warnings)
             .cloned()
             .collect(),
-    ))
+    );
+    out.installed = Some(installed(
+        spec,
+        rep.stats.entries.clone(),
+        rep.stats.created_dirs.clone(),
+    ));
+    Ok(out)
 }
 
 #[cfg(feature = "torrent")]
@@ -581,7 +653,16 @@ fn run_torrent(
     if o.seeded.is_some() {
         summary.push_str(&format!("; seeded {}", human(o.uploaded)));
     }
-    Ok(outcome(summary, o.warnings.clone()))
+    let mut out = outcome(summary, o.warnings.clone());
+    out.installed = Some(match &o.extracted {
+        Some(rep) => installed(
+            &r.spec,
+            rep.stats.entries.clone(),
+            rep.stats.created_dirs.clone(),
+        ),
+        None => installed(&r.spec, o.installed.clone(), o.created_dirs.clone()),
+    });
+    Ok(out)
 }
 
 #[cfg(test)]

@@ -42,6 +42,17 @@ OPTIONS:
         --then <ACTION>        sleep | shutdown after everything succeeded
                                (shut down waits 60 s; cancel with: shutdown /a)
 
+AFTER INSTALL (all optional; nothing outside --dest unless asked):
+        --start-menu           Start Menu shortcut      --desktop   Desktop shortcut
+        --shortcut-target <P>  Program the shortcuts start (default: the only .exe)
+        --name <NAME>          Name for shortcuts and Apps & Features
+        --add-to-path <DIR>    Add a folder of the install to your PATH (repeatable)
+        --uninstall-entry      Apps & Features entry, with an uninstaller
+        --install-record       Write the install record (.rivet\\install.txt) only
+        --portable             Write nothing outside the install folder
+        --run <COMMAND>        Run this after a successful install (in --dest)
+        --uninstall <RECORD>   Remove an install from its record (--quiet: no output)
+
 TORRENTS (full build; --include/--exclude/--route pick and place the torrent's files):
         --no-dht               Don't use the DHT (only trackers and --peer)
         --no-trackers          Don't contact the torrent's trackers
@@ -148,6 +159,8 @@ struct Args {
     routed: bool,
     /// After the last job succeeds.
     then: rivet_platform::power::AfterJob,
+    /// Post-install steps (shortcuts, PATH, Apps & Features...).
+    post: rivet_core::install::PostInstall,
     list: bool,
     profile: rivet_core::limits::Profile,
     extract: ExtractMode,
@@ -162,6 +175,7 @@ fn parse_args() -> Result<Option<Args>, String> {
     let mut url: Option<String> = None;
     let mut sources: Vec<String> = Vec::new();
     let mut then = rivet_platform::power::AfterJob::Nothing;
+    let mut post = rivet_core::install::PostInstall::default();
     let mut dest: Option<PathBuf>;
     let mut spec = DownloadSpec::new("", "");
     let (mut dry_run, mut silent, mut stats) = (false, false, false);
@@ -211,6 +225,12 @@ fn parse_args() -> Result<Option<Args>, String> {
         let lim = preset.limits.clone();
         ov.push(Box::new(move |s| lim.apply(s)));
     }
+    post.start_menu = preset.start_menu.unwrap_or(false);
+    post.desktop = preset.desktop.unwrap_or(false);
+    post.shortcut_target = preset.shortcut.clone();
+    post.path_dirs = preset.add_to_path.clone();
+    post.uninstall_entry = preset.uninstall_entry.unwrap_or(false);
+    post.portable = preset.portable.unwrap_or(false);
     ta.no_dht = preset.dht == Some(false);
     ta.seed = preset.seed.unwrap_or(false) || preset.seed_ratio.is_some();
     ta.seed_ratio = preset.seed_ratio;
@@ -248,6 +268,15 @@ fn parse_args() -> Result<Option<Args>, String> {
                         .map(String::from),
                 );
             }
+            Long("name") => post.name = Some(val(&mut p)?),
+            Long("start-menu") => post.start_menu = true,
+            Long("desktop") => post.desktop = true,
+            Long("shortcut-target") => post.shortcut_target = Some(val(&mut p)?),
+            Long("add-to-path") => post.path_dirs.push(val(&mut p)?),
+            Long("uninstall-entry") => post.uninstall_entry = true,
+            Long("install-record") => post.record = true,
+            Long("portable") => post.portable = true,
+            Long("run") => post.run = Some(val(&mut p)?),
             Long("then") => {
                 let v = val(&mut p)?;
                 then = rivet_platform::power::AfterJob::parse(&v)
@@ -452,6 +481,12 @@ fn parse_args() -> Result<Option<Args>, String> {
             dht: Some(!ta.no_dht),
             seed: Some(ta.seed),
             seed_ratio: ta.seed_ratio,
+            start_menu: Some(post.start_menu),
+            desktop: Some(post.desktop),
+            shortcut: post.shortcut_target.clone(),
+            add_to_path: post.path_dirs.clone(),
+            uninstall_entry: Some(post.uninstall_entry),
+            portable: Some(post.portable),
         };
         rivet_core::preset::save(path, &pr).map_err(|e| e.to_string())?;
         eprintln!("Preset saved to {}", path.display());
@@ -526,7 +561,11 @@ fn parse_args() -> Result<Option<Args>, String> {
     if routed && !is_torrent {
         spec.extract = true;
     }
+    let targets: Vec<PathBuf> = spec.rules.iter().map(|r| r.target.clone()).collect();
+    post.validate(&dest_abs, &targets)
+        .map_err(|e| e.to_string())?;
     Ok(Some(Args {
+        post,
         spec,
         torrent: is_torrent.then(|| ta.clone()),
         sources,
@@ -719,6 +758,10 @@ impl Args {
 }
 
 fn main() -> ExitCode {
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.iter().any(|a| a == "--uninstall") {
+        return uninstall_main(&argv);
+    }
     let args = match parse_args() {
         Ok(Some(a)) => a,
         Ok(None) => return ExitCode::SUCCESS,
@@ -856,7 +899,7 @@ fn run_one(args: Args, control: &Arc<Control>, t0: Instant) -> ExitCode {
                 if !args.silent {
                     print_extract_report(&rep, &args.spec.dest_dir, t0.elapsed().as_secs_f64());
                 }
-                ExitCode::SUCCESS
+                after_install(&args, installed_archive(&args, &rep))
             }
             Err(e) => {
                 eprintln!("error: {e}");
@@ -1005,7 +1048,16 @@ fn run_one(args: Args, control: &Arc<Control>, t0: Instant) -> ExitCode {
                     println!("{} OK: {}", algo.name(), to_hex(d));
                 }
             }
-            ExitCode::SUCCESS
+            let inst = match &o.extracted {
+                Some(rep) => installed_archive(&args, rep),
+                None => rivet_core::install::Installed {
+                    source: args.spec.url.clone(),
+                    root: abs(&args.spec.dest_dir),
+                    files: vec![(o.path.clone(), o.bytes)],
+                    dirs: Vec::new(),
+                },
+            };
+            after_install(&args, inst)
         }
         Err(e) => {
             eprintln!("error: {e}");
@@ -1014,6 +1066,110 @@ fn run_one(args: Args, control: &Arc<Control>, t0: Instant) -> ExitCode {
     };
     print_stats(args.stats, t0);
     code
+}
+
+fn abs(p: &std::path::Path) -> PathBuf {
+    std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+fn installed_archive(
+    args: &Args,
+    rep: &rivet_core::extract::ExtractReport,
+) -> rivet_core::install::Installed {
+    rivet_core::install::Installed {
+        source: args.spec.url.clone(),
+        root: abs(&args.spec.dest_dir),
+        files: rep.stats.entries.clone(),
+        dirs: rep.stats.created_dirs.clone(),
+    }
+}
+
+/// Post-install steps after a successful install.
+fn after_install(args: &Args, inst: rivet_core::install::Installed) -> ExitCode {
+    if args.post.is_empty() || args.dry_run {
+        return ExitCode::SUCCESS;
+    }
+    let exe = std::env::current_exe().unwrap_or_default();
+    match rivet_core::install::finish(&args.post, &inst, &exe) {
+        Ok(f) => {
+            if !args.silent {
+                for l in &f.shortcuts {
+                    println!("Shortcut: {}", l.display());
+                }
+                for d in &f.path_added {
+                    println!("Added to PATH: {} (new terminals see it)", d.display());
+                }
+                if f.entry.is_some() {
+                    println!("Added to Apps & Features (uninstall from there)");
+                }
+                if let Some(r) = &f.record {
+                    println!("Install record: {}", r.display());
+                }
+                if let Some(c) = &f.ran {
+                    println!("Started: {c}");
+                }
+                for w in &f.warnings {
+                    println!("  warning: {w}");
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: the install finished, but a post-install step failed: {e}");
+            ExitCode::from(exit_code(e.kind))
+        }
+    }
+}
+
+/// `--uninstall RECORD [--quiet]`.
+fn uninstall_main(argv: &[String]) -> ExitCode {
+    let pos = argv.iter().position(|a| a == "--uninstall").unwrap();
+    let Some(record) = argv.get(pos + 1) else {
+        eprintln!("error: --uninstall needs the install record (.rivet\\install.txt)");
+        return ExitCode::from(2);
+    };
+    let quiet = argv.iter().any(|a| a == "--quiet");
+    let from_temp = argv.iter().any(|a| a == "--from-temp");
+    let record = std::path::Path::new(record);
+    if !from_temp {
+        let extra: Vec<&str> = if quiet { vec!["--quiet"] } else { vec![] };
+        match rivet_core::install::relaunch_from_temp(record, &extra) {
+            Ok(true) => return ExitCode::SUCCESS,
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(exit_code(e.kind));
+            }
+        }
+    }
+    let r = rivet_core::install::uninstall(record);
+    if from_temp {
+        rivet_core::install::delete_self_later();
+    }
+    match r {
+        Ok(u) => {
+            if !quiet {
+                println!("Uninstalled {}: removed {} files", u.name, u.removed);
+                if !u.kept.is_empty() {
+                    println!(
+                        "Kept {} files that changed since the install:",
+                        u.kept.len()
+                    );
+                    for k in u.kept.iter().take(20) {
+                        println!("  {}", k.display());
+                    }
+                }
+                for w in &u.warnings {
+                    println!("  warning: {w}");
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(exit_code(e.kind))
+        }
+    }
 }
 
 /// Print a verify / repair report. Verify exits 5 when something is missing
@@ -1582,7 +1738,16 @@ fn torrent_job(
                     println!("  warning: {w}");
                 }
             }
-            ExitCode::SUCCESS
+            let inst = match &o.extracted {
+                Some(rep) => installed_archive(args, rep),
+                None => rivet_core::install::Installed {
+                    source: args.spec.url.clone(),
+                    root: abs(&args.spec.dest_dir),
+                    files: o.installed.clone(),
+                    dirs: o.created_dirs.clone(),
+                },
+            };
+            after_install(args, inst)
         }
         Err(e) => fail(e),
     };

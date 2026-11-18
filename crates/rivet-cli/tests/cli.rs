@@ -577,3 +577,174 @@ fn verify_and_repair_exit_codes() {
     let o = cli(&[&url, "--dest", d(&dir), "--verify"]);
     assert_eq!(o.status.code(), Some(2), "{}", text(&o));
 }
+
+/// Registry queries for the post-install sandbox.
+fn reg(args: &[&str]) -> String {
+    let o = Command::new("reg.exe").args(args).output().unwrap();
+    String::from_utf8_lossy(&o.stdout).to_string()
+}
+
+#[test]
+fn post_install_and_uninstall_in_a_sandbox() {
+    use std::io::Write;
+    let dir = tmpdir("post");
+    let sandbox = dir.join("sandbox");
+    std::fs::create_dir_all(&sandbox).unwrap();
+    let zip_path = dir.join("Test Game.zip");
+    {
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+        let o: zip::write::SimpleFileOptions = Default::default();
+        for (n, d) in [
+            ("game.exe", &b"MZ fake exe"[..]),
+            ("bin/tool.exe", b"MZ tool"),
+            ("data/save.cfg", b"volume=5"),
+        ] {
+            w.start_file(n, o).unwrap();
+            w.write_all(d).unwrap();
+        }
+        w.finish().unwrap();
+    }
+    let dest = dir.join("Test Game");
+    let run = |args: &[&str]| {
+        Command::new(EXE)
+            .args(args)
+            .env("RIVET_POSTINSTALL_SANDBOX", &sandbox)
+            .output()
+            .unwrap()
+    };
+    let _ = reg(&["delete", r"HKCU\Software\RivetSandbox", "/f"]);
+    let o = run(&[
+        d(&zip_path),
+        "--dest",
+        d(&dest),
+        "--start-menu",
+        "--desktop",
+        "--add-to-path",
+        "bin",
+        "--uninstall-entry",
+    ]);
+    let t = text(&o);
+    assert!(o.status.success(), "{t}");
+    assert!(sandbox.join("StartMenu/Test Game.lnk").exists(), "{t}");
+    assert!(sandbox.join("Desktop/Test Game.lnk").exists(), "{t}");
+    let entry = reg(&["query", r"HKCU\Software\RivetSandbox\Uninstall", "/s"]);
+    assert!(
+        entry.contains("Test Game") && entry.contains("uninstall.exe"),
+        "{entry}"
+    );
+    let path = reg(&[
+        "query",
+        r"HKCU\Software\RivetSandbox\Environment",
+        "/v",
+        "Path",
+    ]);
+    assert!(
+        path.to_lowercase()
+            .contains(&dest.join("bin").display().to_string().to_lowercase()),
+        "{path}"
+    );
+    let record = dest.join(".rivet").join("install.txt");
+    assert!(record.exists());
+
+    // The user changes a file: uninstalling keeps it.
+    std::thread::sleep(Duration::from_millis(1100));
+    std::fs::write(dest.join("data/save.cfg"), b"volume=9").unwrap();
+    let un = dest.join(".rivet").join("uninstall.exe");
+    let o = Command::new(&un)
+        .args(["--uninstall", d(&record), "--quiet"])
+        .env("RIVET_POSTINSTALL_SANDBOX", &sandbox)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    // The uninstaller hands over to a copy in %TEMP% and returns at once.
+    let t0 = Instant::now();
+    while dest.join("game.exe").exists() || un.exists() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "uninstall didn't finish"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        !dest.join("bin").exists(),
+        "empty folders created by the install are removed"
+    );
+    assert_eq!(
+        std::fs::read(dest.join("data/save.cfg")).unwrap(),
+        b"volume=9",
+        "changed file kept"
+    );
+    assert!(!sandbox.join("StartMenu/Test Game.lnk").exists());
+    assert!(!sandbox.join("Desktop/Test Game.lnk").exists());
+    assert!(!reg(&["query", r"HKCU\Software\RivetSandbox\Uninstall", "/s"]).contains("Test Game"));
+    let path = reg(&[
+        "query",
+        r"HKCU\Software\RivetSandbox\Environment",
+        "/v",
+        "Path",
+    ]);
+    assert!(
+        !path
+            .to_lowercase()
+            .contains(&dest.join("bin").display().to_string().to_lowercase()),
+        "{path}"
+    );
+    let _ = reg(&["delete", r"HKCU\Software\RivetSandbox", "/f"]);
+}
+
+#[test]
+fn portable_refuses_changes_outside_the_folder() {
+    let dir = tmpdir("portable");
+    let o = cli(&[
+        "https://example.com/x.zip",
+        "--dest",
+        d(&dir),
+        "--portable",
+        "--desktop",
+    ]);
+    assert_eq!(o.status.code(), Some(2), "{}", text(&o));
+    assert!(text(&o).contains("Portable mode"), "{}", text(&o));
+    let o = cli(&[
+        "https://example.com/x.zip",
+        "--dest",
+        d(&dir),
+        "--portable",
+        "--route",
+        r"*.pak -> C:\Elsewhere",
+    ]);
+    assert_eq!(o.status.code(), Some(2), "{}", text(&o));
+}
+
+#[test]
+fn run_after_install_starts_the_given_command() {
+    use std::io::Write;
+    let dir = tmpdir("run-after");
+    std::fs::create_dir_all(&*dir).unwrap();
+    let zip_path = dir.join("app.zip");
+    {
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+        w.start_file("readme.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        w.write_all(b"hi").unwrap();
+        w.finish().unwrap();
+    }
+    let dest = dir.join("out");
+    let o = cli(&[
+        d(&zip_path),
+        "--dest",
+        d(&dest),
+        "--portable",
+        "--run",
+        "copy readme.txt \"ran ok.txt\"",
+    ]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(text(&o).contains("Started:"), "{}", text(&o));
+    let t0 = Instant::now();
+    while !dest.join("ran ok.txt").exists() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "the command didn't run"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

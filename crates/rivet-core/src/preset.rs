@@ -29,6 +29,14 @@ pub struct Preset {
     pub dht: Option<bool>,
     pub seed: Option<bool>,
     pub seed_ratio: Option<f64>,
+    // Post-install. A command to run is deliberately not part of presets:
+    // a shared preset must never make Rivet start a program.
+    pub start_menu: Option<bool>,
+    pub desktop: Option<bool>,
+    pub shortcut: Option<String>,
+    pub add_to_path: Vec<String>,
+    pub uninstall_entry: Option<bool>,
+    pub portable: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -436,6 +444,17 @@ pub fn parse(text: &str) -> Result<Preset, String> {
                     _ => return Err(err("seed_ratio must be a number above 0".into())),
                 })
             }
+            "start_menu" => p.start_menu = Some(want_bool(v, key).map_err(err)?),
+            "desktop" => p.desktop = Some(want_bool(v, key).map_err(err)?),
+            "shortcut" => p.shortcut = Some(want_str(v, key).map_err(err)?),
+            "add_to_path" => p.add_to_path = want_list(v, key).map_err(err)?,
+            "uninstall_entry" => p.uninstall_entry = Some(want_bool(v, key).map_err(err)?),
+            "portable" => p.portable = Some(want_bool(v, key).map_err(err)?),
+            "run" => {
+                return Err(err(
+                    "presets can't run commands (use --run on the command line)".into(),
+                ));
+            }
             _ => return Err(err(format!("unknown setting \"{key}\""))),
         }
     }
@@ -554,6 +573,22 @@ pub fn to_text(p: &Preset) -> String {
     if let Some(r) = p.seed_ratio {
         kv("seed_ratio", format!("{r:?}"));
     }
+    for (k, v) in [
+        ("start_menu", p.start_menu),
+        ("desktop", p.desktop),
+        ("uninstall_entry", p.uninstall_entry),
+        ("portable", p.portable),
+    ] {
+        if let Some(v) = v {
+            kv(k, v.to_string());
+        }
+    }
+    if let Some(t) = &p.shortcut {
+        kv("shortcut", quote(t));
+    }
+    if !p.add_to_path.is_empty() {
+        kv("add_to_path", list(&p.add_to_path));
+    }
     s
 }
 
@@ -605,6 +640,12 @@ mod tests {
             dht: Some(false),
             seed: Some(true),
             seed_ratio: Some(1.5),
+            start_menu: Some(true),
+            desktop: Some(false),
+            shortcut: Some(r"bin\game.exe".into()),
+            add_to_path: vec!["bin".into()],
+            uninstall_entry: Some(true),
+            portable: Some(false),
         };
         let text = to_text(&p);
         let base = Profile::Quiet.settings();

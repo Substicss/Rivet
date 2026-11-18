@@ -55,6 +55,22 @@ const ID_QUEUE: u16 = 125;
 const ID_WHEN: u16 = 126;
 const ID_QUEUE_VIEW: u16 = 147;
 const ID_QUEUE_CLEAR: u16 = 148;
+const ID_POST_EDIT0: u16 = 150; // 150..154: name, target, path, run
+const ID_POST_TOGGLE0: u16 = 160; // 160..164: start menu, desktop, entry, portable
+const POST_EDITS: usize = 4;
+const POST_TOGGLES: usize = 4;
+const POST_TOGGLE_NAMES: [&str; POST_TOGGLES] = [
+    "Start &Menu shortcut",
+    "Desktop shortcut",
+    "Apps && Features entry",
+    "Portable",
+];
+const POST_CUES: [&str; POST_EDITS] = [
+    "Name (default: from the download)",
+    "Program for shortcuts, e.g. bin\\game.exe (default: the only .exe)",
+    "Folder to add to your PATH, e.g. bin (empty: none)",
+    "Command to run after installing, in the install folder (empty: none)",
+];
 const ID_TAB0: u16 = 130; // 130..=132
 const ID_FILTER: u16 = 140;
 const ID_LIST: u16 = 141;
@@ -107,6 +123,7 @@ enum Tab {
     Pick,
     Layout,
     Queue,
+    After,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -150,6 +167,8 @@ pub struct Args {
     pub preset: Option<PathBuf>,
     /// `--verify` / `--repair` (scripted checks).
     pub check: rivet_core::extract::Check,
+    /// After install options from the command line.
+    pub post: rivet_core::install::PostInstall,
     /// After everything succeeded.
     pub then: rivet_platform::power::AfterJob,
     /// Sources to queue (with the options given on the command line).
@@ -200,7 +219,9 @@ struct Hw {
     queue: HWND,
     when: HWND,
     // Panels: created the first time they open (keeps start-up fast).
-    tabs: Cell<[HWND; 4]>,
+    tabs: Cell<[HWND; 5]>,
+    post_edits: Cell<[HWND; POST_EDITS]>,
+    post_toggles: Cell<[HWND; POST_TOGGLES]>,
     queue_view: Cell<HWND>,
     queue_clear: Cell<HWND>,
     filter: Cell<HWND>,
@@ -292,6 +313,9 @@ pub struct App {
     autostart: Cell<bool>,
     /// The running job verifies or repairs instead of installing.
     check_mode: Cell<rivet_core::extract::Check>,
+    /// After install: toggles and texts (kept while the panel doesn't exist).
+    post_on: Cell<[bool; POST_TOGGLES]>,
+    post_text: RefCell<[String; POST_EDITS]>,
     /// Picks to restore once a queued job's file list is in.
     pending_skip: RefCell<Option<std::collections::HashSet<String>>>,
     peak_rate: Cell<[f64; 3]>,
@@ -643,7 +667,9 @@ impl App {
             preset: btn(ID_PRESET, "&More"),
             queue: btn(ID_QUEUE, "Add to &queue"),
             when: combo(ID_WHEN),
-            tabs: Cell::new([std::ptr::null_mut(); 4]),
+            tabs: Cell::new([std::ptr::null_mut(); 5]),
+            post_edits: Cell::new([std::ptr::null_mut(); POST_EDITS]),
+            post_toggles: Cell::new([std::ptr::null_mut(); POST_TOGGLES]),
             queue_view: Cell::new(std::ptr::null_mut()),
             queue_clear: Cell::new(std::ptr::null_mut()),
             filter: Cell::new(std::ptr::null_mut()),
@@ -674,6 +700,7 @@ impl App {
                 1 => Tab::Pick,
                 2 => Tab::Layout,
                 3 => Tab::Queue,
+                4 => Tab::After,
                 _ => Tab::Files,
             }),
             details_open: Cell::new(args.details),
@@ -728,6 +755,18 @@ impl App {
             queue_pos: Cell::new(None),
             autostart: Cell::new(false),
             check_mode: Cell::new(args.check),
+            post_on: Cell::new([
+                args.post.start_menu,
+                args.post.desktop,
+                args.post.uninstall_entry,
+                args.post.portable,
+            ]),
+            post_text: RefCell::new([
+                args.post.name.clone().unwrap_or_default(),
+                args.post.shortcut_target.clone().unwrap_or_default(),
+                args.post.path_dirs.first().cloned().unwrap_or_default(),
+                args.post.run.clone().unwrap_or_default(),
+            ]),
             pending_skip: RefCell::new(None),
             peak_rate: Cell::new([0.0; 3]),
             args,
@@ -864,7 +903,31 @@ impl App {
             btn(ID_TAB0 + 1, "Pick files"),
             btn(ID_TAB0 + 2, "Routes && layout"),
             btn(ID_TAB0 + 3, "Queue"),
+            btn(ID_TAB0 + 4, "After install"),
         ]);
+        h.post_edits.set(std::array::from_fn(|i| {
+            child(
+                "Edit",
+                "",
+                tab | ES_AUTOHSCROLL as u32,
+                WS_EX_CLIENTEDGE,
+                main,
+                ID_POST_EDIT0 + i as u16,
+            )
+        }));
+        h.post_toggles.set(std::array::from_fn(|i| {
+            btn(ID_POST_TOGGLE0 + i as u16, POST_TOGGLE_NAMES[i])
+        }));
+        {
+            let texts = self.post_text.borrow().clone();
+            self.suppress.set(true);
+            for (i, e) in h.post_edits.get().iter().enumerate() {
+                let cue = wide(POST_CUES[i]);
+                send(*e, EM_SETCUEBANNER, 1, cue.as_ptr() as isize);
+                ui::set_text(*e, &texts[i]);
+            }
+            self.suppress.set(false);
+        }
         h.queue_view.set(child(
             "Edit",
             "",
@@ -1111,6 +1174,14 @@ impl App {
             h.when,
             h.queue_view.get(),
             h.queue_clear.get(),
+            h.post_edits.get()[0],
+            h.post_edits.get()[1],
+            h.post_edits.get()[2],
+            h.post_edits.get()[3],
+            h.post_toggles.get()[0],
+            h.post_toggles.get()[1],
+            h.post_toggles.get()[2],
+            h.post_toggles.get()[3],
             h.filter.get(),
             h.list.get(),
             h.tree.get(),
@@ -1325,6 +1396,10 @@ impl App {
         show(h.routes.get(), lay);
         show(h.layout.get(), lay);
         let qt = det && tab == Tab::Queue;
+        let at = det && tab == Tab::After;
+        for c in h.post_edits.get().iter().chain(h.post_toggles.get().iter()) {
+            show(*c, at);
+        }
         show(h.queue_view.get(), qt);
         show(h.queue_clear.get(), qt);
         if det {
@@ -1354,6 +1429,22 @@ impl App {
                 a.counts = rect(m, y, w - 2 * m, row_h);
                 y += row_h + s(4);
                 place(h.tree.get(), rect(m, y, w - 2 * m, (bottom - y).max(s(60))));
+            } else if at {
+                a.counts = rect(m, y, w - 2 * m, row_h);
+                y += row_h + s(6);
+                let e = h.post_edits.get();
+                let full = |y| rect(m, y, w - 2 * m, row_h);
+                place(e[0], full(y));
+                y += row_h + s(6);
+                place(e[1], full(y));
+                y += row_h + s(10);
+                for (i, t) in h.post_toggles.get().iter().enumerate() {
+                    place(*t, rect(m + i as i32 * s(176), y, s(170), row_h));
+                }
+                y += row_h + s(10);
+                place(e[2], full(y));
+                y += row_h + s(6);
+                place(e[3], full(y));
             } else if qt {
                 a.counts = rect(m, y, w - 2 * m - s(130), row_h);
                 place(h.queue_clear.get(), rect(w - m - s(122), y, s(122), row_h));
@@ -1775,6 +1866,9 @@ impl App {
                 }
                 None => "The file list isn't known yet for this source.".into(),
             },
+            Tab::After => {
+                "All optional. Nothing outside the install folder changes unless you choose it here.".into()
+            }
             Tab::Queue => {
                 let q = self.queue.borrow();
                 let waiting = q.iter().filter(|j| j.status == QStatus::Waiting).count();
@@ -1846,8 +1940,15 @@ impl App {
             ID_SEED => Some(4),
             _ => None,
         };
-        if let Some(t) = toggle_idx {
-            let on = self.toggles.get()[t];
+        let post_idx = (ID_POST_TOGGLE0..ID_POST_TOGGLE0 + POST_TOGGLES as u16)
+            .contains(&id)
+            .then(|| (id - ID_POST_TOGGLE0) as usize);
+        if toggle_idx.is_some() || post_idx.is_some() {
+            let on = match (toggle_idx, post_idx) {
+                (Some(t), _) => self.toggles.get()[t],
+                (_, Some(t)) => self.post_on.get()[t],
+                _ => false,
+            };
             let bs = scale(14, d);
             let by = r.top + (r.bottom - r.top - bs) / 2;
             let b = rect(r.left + scale(2, d), by, bs, bs);
@@ -1907,7 +2008,7 @@ impl App {
             }
             return;
         }
-        let tab_idx = (ID_TAB0..ID_TAB0 + 4)
+        let tab_idx = (ID_TAB0..ID_TAB0 + 5)
             .contains(&id)
             .then(|| (id - ID_TAB0) as usize);
         if let Some(t) = tab_idx {
@@ -2079,6 +2180,7 @@ impl App {
                 seed: t[4],
                 seed_ratio: t[4].then_some(1.0),
             },
+            post: self.current_post(),
         })
     }
 
@@ -2300,7 +2402,42 @@ impl App {
         invalidate(self.hw.main, None);
     }
 
+    /// The After install options.
+    fn current_post(&self) -> rivet_core::install::PostInstall {
+        let edits = self.hw.post_edits.get();
+        let backing = self.post_text.borrow().clone();
+        let text = |i: usize| {
+            let t = if edits[i].is_null() {
+                backing[i].clone()
+            } else {
+                ui::get_text(edits[i])
+            };
+            let t = t.trim().to_string();
+            (!t.is_empty()).then_some(t)
+        };
+        let on = self.post_on.get();
+        rivet_core::install::PostInstall {
+            name: text(0),
+            shortcut_target: text(1),
+            start_menu: on[0],
+            desktop: on[1],
+            path_dirs: text(2).into_iter().collect(),
+            uninstall_entry: on[2],
+            record: false,
+            portable: on[3],
+            run: text(3),
+        }
+    }
+
     fn start(&self) {
+        if let Ok(spec) = self.spec() {
+            let targets: Vec<PathBuf> = spec.rules.iter().map(|r| r.target.clone()).collect();
+            if let Err(e) = self.current_post().validate(&spec.dest_dir, &targets) {
+                *self.message.borrow_mut() = (e.to_string(), Tone::Warn);
+                invalidate(self.hw.main, None);
+                return;
+            }
+        }
         if self.queue_pos.get().is_none() && self.queue_waiting() {
             if self.st.get() == St::Planned && !ui::get_text(self.hw.source).trim().is_empty() {
                 self.add_to_queue();
@@ -2948,6 +3085,12 @@ impl App {
             dht: Some(t[3]),
             seed: Some(t[4]),
             seed_ratio: None,
+            start_menu: Some(self.post_on.get()[0]),
+            desktop: Some(self.post_on.get()[1]),
+            shortcut: self.current_post().shortcut_target,
+            add_to_path: self.current_post().path_dirs,
+            uninstall_entry: Some(self.post_on.get()[2]),
+            portable: Some(self.post_on.get()[3]),
         }
     }
 
@@ -3032,6 +3175,36 @@ impl App {
         self.sync_limits_ui();
         for b in [h.extract, h.keep, h.link, h.dht, h.seed] {
             invalidate(b, None);
+        }
+        let mut on = self.post_on.get();
+        for (slot, v) in [
+            (0, p.start_menu),
+            (1, p.desktop),
+            (2, p.uninstall_entry),
+            (3, p.portable),
+        ] {
+            if let Some(v) = v {
+                on[slot] = v;
+            }
+        }
+        self.post_on.set(on);
+        {
+            let mut texts = self.post_text.borrow_mut();
+            if let Some(t) = &p.shortcut {
+                texts[1] = t.clone();
+            }
+            if let Some(d) = p.add_to_path.first() {
+                texts[2] = d.clone();
+            }
+            let edits = h.post_edits.get();
+            self.suppress.set(true);
+            for i in [1, 2] {
+                ui::set_text(edits[i], &texts[i]);
+            }
+            self.suppress.set(false);
+        }
+        for t in h.post_toggles.get() {
+            invalidate(t, None);
         }
         self.request_plan();
     }
@@ -3631,6 +3804,21 @@ fn handle(a: &'static App, h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LR
                     }
                 }
                 (ID_PRESET, BN_CLICKED) => a.preset_menu(),
+                (i, BN_CLICKED)
+                    if (ID_POST_TOGGLE0..ID_POST_TOGGLE0 + POST_TOGGLES as u16).contains(&i) =>
+                {
+                    let mut on = a.post_on.get();
+                    let k = (i - ID_POST_TOGGLE0) as usize;
+                    on[k] = !on[k];
+                    a.post_on.set(on);
+                    invalidate(l as HWND, None);
+                }
+                (i, EN_CHANGE)
+                    if (ID_POST_EDIT0..ID_POST_EDIT0 + POST_EDITS as u16).contains(&i) =>
+                {
+                    let k = (i - ID_POST_EDIT0) as usize;
+                    a.post_text.borrow_mut()[k] = ui::get_text(hw.post_edits.get()[k]);
+                }
                 (ID_QUEUE, BN_CLICKED) => a.add_to_queue(),
                 (ID_QUEUE_CLEAR, BN_CLICKED) => {
                     a.queue
@@ -3729,12 +3917,13 @@ fn handle(a: &'static App, h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LR
                     a.resize_window();
                     invalidate(hw.limits, None);
                 }
-                (i, BN_CLICKED) if (ID_TAB0..ID_TAB0 + 4).contains(&i) => {
+                (i, BN_CLICKED) if (ID_TAB0..ID_TAB0 + 5).contains(&i) => {
                     a.tab.set(match i - ID_TAB0 {
                         0 => Tab::Files,
                         1 => Tab::Pick,
                         2 => Tab::Layout,
-                        _ => Tab::Queue,
+                        3 => Tab::Queue,
+                        _ => Tab::After,
                     });
                     for t in hw.tabs.get() {
                         invalidate(t, None);

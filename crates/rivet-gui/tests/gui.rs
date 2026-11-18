@@ -365,3 +365,58 @@ fn verify_and_repair_from_the_app() {
     }
     assert_eq!(run(&["--verify"]), 0, "clean after repair");
 }
+
+#[test]
+fn post_install_from_the_app_then_uninstall() {
+    let dir = tmpdir("post");
+    let sandbox = dir.join("sandbox");
+    std::fs::create_dir_all(&sandbox).unwrap();
+    let zip = dir.join("Demo.zip");
+    make_zip(&zip, 3);
+    let dest = dir.join("Demo");
+    let reg = |args: &[&str]| {
+        String::from_utf8_lossy(&Command::new("reg.exe").args(args).output().unwrap().stdout)
+            .to_string()
+    };
+    let key = r"HKCU\Software\RivetSandbox";
+    let _ = reg(&["delete", key, "/f"]);
+    let mut c = Command::new(EXE)
+        .args([
+            d(&zip),
+            "--dest",
+            d(&dest),
+            "--start-menu",
+            "--uninstall-entry",
+            "--name",
+            "Demo App",
+            "--shortcut-target",
+            "app/big1.pak",
+            "--start",
+            "--exit-when-done",
+        ])
+        .env("RIVET_POSTINSTALL_SANDBOX", &sandbox)
+        .spawn()
+        .unwrap();
+    assert_eq!(c.wait().unwrap().code(), Some(0));
+    assert!(sandbox.join("StartMenu/Demo App.lnk").exists());
+    assert!(reg(&["query", &format!(r"{key}\Uninstall"), "/s"]).contains("Demo App"));
+    let record = dest.join(".rivet/install.txt");
+    let un = dest.join(".rivet/uninstall.exe");
+    let status = Command::new(&un)
+        .args(["--uninstall", d(&record), "--quiet"])
+        .env("RIVET_POSTINSTALL_SANDBOX", &sandbox)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let t0 = Instant::now();
+    while dest.exists() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "uninstall didn't finish"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!sandbox.join("StartMenu/Demo App.lnk").exists());
+    assert!(!reg(&["query", &format!(r"{key}\Uninstall"), "/s"]).contains("Demo App"));
+    let _ = reg(&["delete", key, "/f"]);
+}

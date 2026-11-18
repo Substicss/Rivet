@@ -244,6 +244,10 @@ pub struct TorrentOutcome {
     pub seeded: Option<Duration>,
     pub extracted: Option<ExtractReport>,
     pub warnings: Vec<String>,
+    /// Files now in place (path, size) and folders created, for an
+    /// uninstall record.
+    pub installed: Vec<(PathBuf, u64)>,
+    pub created_dirs: Vec<PathBuf>,
 }
 
 /// Where each torrent file goes, for a spec's picks, routes and overwrite
@@ -1078,6 +1082,8 @@ impl Ctx<'_> {
                     warnings: Vec::new(),
                 }),
                 warnings: Vec::new(),
+                installed: Vec::new(),
+                created_dirs: Vec::new(),
             });
         }
         let extracted = match (plan.archive, archive_id, extracted) {
@@ -1173,6 +1179,12 @@ impl Ctx<'_> {
                 })
             }),
             warnings,
+            installed: plan
+                .files
+                .iter()
+                .filter_map(|f| f.dest.clone().map(|d| (d, f.len)))
+                .collect(),
+            created_dirs: self.files.dirs.lock().unwrap().clone(),
         })
     }
 
