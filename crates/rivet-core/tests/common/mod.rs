@@ -6,15 +6,14 @@ use rivet_core::download::{self, DownloadSpec, Outcome};
 use rivet_core::hash::{Expected, HashAlgo, Hasher};
 use rivet_core::progress::{Event, Progress};
 use rivet_testserver::{Config, Content, Resource, TestServer};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-pub fn tmpdir(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("rivet-seg-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    d
+/// A temp folder for one test, deleted when the test passes.
+pub fn tmpdir(name: &str) -> rivet_testserver::TempDir {
+    rivet_testserver::TempDir::new(&format!("seg-{name}"))
 }
 
 pub fn generated(len: u64, seed: u64) -> Content {

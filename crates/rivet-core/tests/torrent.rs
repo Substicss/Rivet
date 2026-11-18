@@ -17,10 +17,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
-fn tmpdir(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("rivet-torrent-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
+/// A temp folder for one test, deleted when the test passes.
+fn tmpdir(name: &str) -> rivet_testserver::TempDir {
+    let d = rivet_testserver::TempDir::new(&format!("torrent-{name}"));
+    std::fs::create_dir_all(&*d).unwrap();
     d
 }
 

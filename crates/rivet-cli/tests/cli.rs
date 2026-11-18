@@ -12,10 +12,9 @@ use std::time::{Duration, Instant};
 
 const EXE: &str = env!("CARGO_BIN_EXE_rivet-cli");
 
-fn tmpdir(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("rivet-cli-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    d
+/// A temp folder for one test, deleted when the test passes.
+fn tmpdir(name: &str) -> rivet_testserver::TempDir {
+    rivet_testserver::TempDir::new(&format!("cli-{name}"))
 }
 
 fn server(content: Content) -> (TestServer, String) {
@@ -244,7 +243,8 @@ fn profiles_and_limit_flags_parse() {
 #[test]
 fn dry_run_writes_nothing() {
     let (_srv, url) = server(Content::Generated { len: 1000, seed: 1 });
-    let dir = tmpdir("dry").join("sub");
+    let dir_base = tmpdir("dry");
+    let dir = dir_base.join("sub");
     let o = cli(&[&url, "--dest", d(&dir), "--dry-run"]);
     let out = text(&o);
     assert!(o.status.success(), "{out}");

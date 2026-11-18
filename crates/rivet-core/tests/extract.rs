@@ -9,10 +9,9 @@ use rivet_core::{Control, ErrorKind};
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 
-fn tmpdir(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("rivet-x-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    d
+/// A temp folder for one test, deleted when the test passes.
+fn tmpdir(name: &str) -> rivet_testserver::TempDir {
+    rivet_testserver::TempDir::new(&format!("x-{name}"))
 }
 
 fn crc(data: &[u8]) -> u32 {
@@ -89,7 +88,9 @@ fn run_file(
     std::fs::create_dir_all(&src).unwrap();
     let p = src.join(name);
     std::fs::write(&p, bytes).unwrap();
-    extract::extract_file(&p, dest, o, &Progress::default(), &Control::new())
+    let r = extract::extract_file(&p, dest, o, &Progress::default(), &Control::new());
+    let _ = std::fs::remove_dir_all(&src);
+    r
 }
 
 // ---- archive builders -------------------------------------------------------

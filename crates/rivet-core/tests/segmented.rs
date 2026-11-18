@@ -275,7 +275,8 @@ fn no_sockets_leak_after_a_parallel_download() {
 fn cancel_during_parallel_download_rolls_back() {
     let (srv, url) = server_with("/f.bin", Resource::new(generated(20_000_000, 14)));
     srv.with(|c| c.faults.throttle_bps = Some(2_000_000));
-    let dir = tmpdir("cancel").join("sub");
+    let dir_base = tmpdir("cancel");
+    let dir = dir_base.join("sub");
     let r = run_and_then(&spec(&url, &dir), 1_000_000, |c| c.cancel());
     assert_eq!(r.result.unwrap_err().kind, ErrorKind::Cancelled);
     assert!(!dir.exists());

@@ -87,7 +87,9 @@ fn sevenz_of(f: &[(String, Vec<u8>)], tag: &str) -> Vec<u8> {
     }
     let out = src.with_extension("7z");
     sevenz_rust2::compress_to_path(&src, &out).unwrap();
-    std::fs::read(out).unwrap()
+    let bytes = std::fs::read(&out).unwrap();
+    let _ = std::fs::remove_file(&out);
+    bytes
 }
 
 fn serve(path: &str, bytes: Vec<u8>) -> (rivet_testserver::TestServer, String) {
@@ -384,7 +386,8 @@ fn cancelled_streaming_extraction_removes_everything() {
     let f = files(30, 200_000);
     let (srv, url) = serve("/c.tar", tar_of(&f));
     srv.with(|c| c.faults.throttle_bps = Some(1_000_000));
-    let dest = tmpdir("cancel-x").join("sub");
+    let dest_base = tmpdir("cancel-x");
+    let dest = dest_base.join("sub");
     let mut s = spec(&url, &dest);
     s.extract = true;
     let e = run_until_files(&s, 5, true).result.unwrap_err();

@@ -15,6 +15,12 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+# Debug builds: full debug info for Rivet's own crates, none for
+# dependencies. Keeps target\debug several times smaller; release builds are
+# unaffected.
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 lto = "fat"
 codegen-units = 1

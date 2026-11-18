@@ -5,16 +5,16 @@
 
 use rivet_testserver::{Config, Content, Resource, TestServer};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 const EXE: &str = env!("CARGO_BIN_EXE_rivet");
 
-fn tmpdir(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("rivet-gui-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
+/// A temp folder for one test, deleted when the test passes.
+fn tmpdir(name: &str) -> rivet_testserver::TempDir {
+    let d = rivet_testserver::TempDir::new(&format!("gui-{name}"));
+    std::fs::create_dir_all(&*d).unwrap();
     d
 }
 

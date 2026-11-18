@@ -56,7 +56,21 @@ fn zip_of(f: &[(String, Vec<u8>)]) -> Vec<u8> {
     w.finish().unwrap().into_inner()
 }
 
-fn write_local(bytes: &[u8], name: &str) -> PathBuf {
+/// A local archive, with the temp folder that holds it (deleted when the
+/// test ends).
+struct Local {
+    _dir: rivet_testserver::TempDir,
+    path: PathBuf,
+}
+
+impl std::ops::Deref for Local {
+    type Target = PathBuf;
+    fn deref(&self) -> &PathBuf {
+        &self.path
+    }
+}
+
+fn write_local(bytes: &[u8], name: &str) -> Local {
     // Unique per call: tests run in parallel and share archive names.
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -64,7 +78,7 @@ fn write_local(bytes: &[u8], name: &str) -> PathBuf {
     std::fs::create_dir_all(&d).unwrap();
     let p = d.join(name);
     std::fs::write(&p, bytes).unwrap();
-    p
+    Local { _dir: d, path: p }
 }
 
 fn rules(dest: &Path, r: &[&str]) -> Vec<Rule> {

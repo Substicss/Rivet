@@ -519,6 +519,53 @@ pub fn simple(content: Content) -> (TestServer, String) {
     (s, url)
 }
 
+/// A per-test folder under the system temp folder, deleted when the test
+/// ends. Kept when the test fails (panics), so the files can be inspected.
+/// Dereferences to its path.
+pub struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    /// `%TEMP%\rivet-<name>-<pid>`, emptied if it already exists.
+    pub fn new(name: &str) -> TempDir {
+        let d = std::env::temp_dir().join(format!("rivet-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        TempDir(d)
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for TempDir {
+    type Target = std::path::PathBuf;
+    fn deref(&self) -> &std::path::PathBuf {
+        &self.0
+    }
+}
+
+impl AsRef<std::path::Path> for TempDir {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            // A file may still be closing (antivirus scans on close): retry briefly.
+            for _ in 0..20 {
+                match std::fs::remove_dir_all(&self.0) {
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                        thread::sleep(Duration::from_millis(50))
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

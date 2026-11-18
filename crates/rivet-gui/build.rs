@@ -24,5 +24,7 @@ fn main() {
             println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}");
         }
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
+        // The unit-test build of the binary uses fewer DLLs; no warning for that.
+        println!("cargo:rustc-link-arg-bins=/IGNORE:4199");
     }
 }

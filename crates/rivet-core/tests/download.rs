@@ -7,14 +7,13 @@ use rivet_core::rangeset::RangeSet;
 use rivet_core::state::ResumeState;
 use rivet_core::{Control, ErrorKind};
 use rivet_testserver::{Config, Content, Resource, TestServer};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-fn tmpdir(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("rivet-it-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    d
+/// A temp folder for one test, deleted when the test passes.
+fn tmpdir(name: &str) -> rivet_testserver::TempDir {
+    rivet_testserver::TempDir::new(&format!("it-{name}"))
 }
 
 fn sha256(data: &[u8]) -> Vec<u8> {
@@ -456,7 +455,8 @@ fn changed_size_on_server_restarts_from_zero() {
 fn cancel_rolls_back_everything() {
     let (srv, url) = server(Resource::new(generated(5_000_000, 17)));
     srv.with(|c| c.faults.throttle_bps = Some(4_000_000));
-    let dir = tmpdir("cancel").join("new-subdir");
+    let dir_base = tmpdir("cancel");
+    let dir = dir_base.join("new-subdir");
     let e = run_and_stop(&spec(&url, &dir), 500_000, true)
         .result
         .unwrap_err();
@@ -550,7 +550,8 @@ fn corrupt_state_file_is_ignored() {
 #[test]
 fn dry_run_plans_without_writing() {
     let (srv, url) = server(Resource::new(generated(1_234_567, 22)));
-    let dir = tmpdir("plan").join("not-created");
+    let dir_base = tmpdir("plan");
+    let dir = dir_base.join("not-created");
     let p = download::plan(&spec(&url, &dir), &Control::new()).unwrap();
     assert_eq!(p.total, Some(1_234_567));
     assert!(p.ranges && p.resumable);
