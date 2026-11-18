@@ -568,3 +568,38 @@ fn extracts_a_7z_torrent_once_complete() {
     assert_eq!(std::fs::read(dest.join("d/a.bin")).unwrap(), a);
     assert_eq!(tree(&dest), ["d/a.bin"]);
 }
+
+#[test]
+fn picks_can_change_after_the_metadata_is_in() {
+    let base = tmpdir("reselect");
+    let (root, files) = game(&base.join("src"));
+    let s = seed(&root, 16 * 1024);
+    let dest = base.join("dest");
+    let c = Control::new();
+    let mut t = Torrent::open(
+        spec(s.torrent_file(&base).to_str().unwrap(), &dest, s.addr),
+        &c,
+    )
+    .unwrap();
+    assert_eq!(
+        t.plan.files.iter().filter(|f| f.selected).count(),
+        files.len()
+    );
+    t.reselect(|sp| {
+        sp.select.skip = Arc::new(
+            ["data".to_string(), "bin/core.dll".to_string()]
+                .into_iter()
+                .collect(),
+        );
+    })
+    .unwrap();
+    assert_eq!(t.plan.selected_bytes, 100_003 + 517);
+    // A change that selects nothing is refused and leaves the plan alone.
+    assert!(
+        t.reselect(|sp| sp.select.include = parse_list("nothing/**").unwrap())
+            .is_err()
+    );
+    assert_eq!(t.plan.selected_bytes, 100_003 + 517);
+    t.download(&Progress::default(), &c, &|_| {}).unwrap();
+    assert_eq!(tree(&dest), ["Game/bin/game.exe", "Game/readme.txt"]);
+}

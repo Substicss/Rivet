@@ -23,3 +23,37 @@ strip = true
 opt-level = 3
 debug = false
 incremental = false
+
+# Size over speed for the torrent engine's own code (the `full` build only):
+# its hot path, piece hashing, runs in the OS crypto API, and the network
+# code is I/O-bound. Rivet's own I/O, hashing and decompression stay at
+# opt-level 3 (the spec's "3 for hot paths, s for the rest").
+[profile.release.package]
+librqbit = { opt-level = "s" }
+librqbit-core = { opt-level = "s" }
+librqbit-dht = { opt-level = "s" }
+librqbit-peer-protocol = { opt-level = "s" }
+librqbit-tracker-comms = { opt-level = "s" }
+librqbit-upnp = { opt-level = "s" }
+librqbit-utp = { opt-level = "s" }
+librqbit-lsd = { opt-level = "s" }
+librqbit-bencode = { opt-level = "s" }
+librqbit-dualstack-sockets = { opt-level = "s" }
+tokio = { opt-level = "s" }
+reqwest = { opt-level = "s" }
+hyper = { opt-level = "s" }
+hyper-util = { opt-level = "s" }
+axum = { opt-level = "s" }
+axum-core = { opt-level = "s" }
+tower = { opt-level = "s" }
+tower-http = { opt-level = "s" }
+serde = { opt-level = "s" }
+serde_json = { opt-level = "s" }
+url = { opt-level = "s" }
+idna = { opt-level = "s" }
+regex = { opt-level = "s" }
+regex-automata = { opt-level = "s" }
+regex-syntax = { opt-level = "s" }
+tracing = { opt-level = "s" }
+futures-util = { opt-level = "s" }
+dashmap = { opt-level = "s" }

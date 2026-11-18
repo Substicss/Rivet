@@ -422,6 +422,115 @@ impl Limits {
     }
 }
 
+/// Live usage against the limits, sampled by UIs (about 1-10 times a
+/// second): speeds, CPU, the app's RAM, and what is holding the job back.
+#[derive(Clone, Debug, Default)]
+pub struct Usage {
+    pub net_bps: f64,
+    pub up_bps: f64,
+    /// Bytes written to disk per second (download part files and extraction).
+    pub disk_bps: f64,
+    /// Percent of the whole machine.
+    pub cpu_percent: f64,
+    /// The app's private bytes.
+    pub ram: u64,
+    pub connections: u32,
+    /// e.g. ["download cap", "disk cap"]; empty when nothing limits the job.
+    pub limited_by: Vec<&'static str>,
+}
+
+/// Turns counters into rates between two samples.
+pub struct Monitor {
+    at: Instant,
+    waits: [u64; 3],
+    cpu: Duration,
+    received: u64,
+    uploaded: u64,
+    disk: u64,
+    smooth: [f64; 3],
+}
+
+fn disk_bytes(p: &crate::progress::Progress) -> u64 {
+    p.written.load(Relaxed) + p.extracted_bytes.load(Relaxed)
+}
+
+impl Monitor {
+    pub fn new(l: &Limits, p: &crate::progress::Progress) -> Self {
+        Self {
+            at: Instant::now(),
+            waits: Self::waits(l),
+            cpu: os::process_cpu_time(),
+            received: p.received.load(Relaxed),
+            uploaded: p.uploaded.load(Relaxed),
+            disk: disk_bytes(p),
+            smooth: [0.0; 3],
+        }
+    }
+
+    fn waits(l: &Limits) -> [u64; 3] {
+        [
+            l.download.waited_ns.load(Relaxed),
+            l.disk.waited_ns.load(Relaxed),
+            l.window_wait_ns.load(Relaxed),
+        ]
+    }
+
+    pub fn sample(&mut self, l: &Limits, p: &crate::progress::Progress) -> Usage {
+        let now = Instant::now();
+        let dt = (now - self.at).as_secs_f64().max(1e-3);
+        let w = Self::waits(l);
+        let busy = |i: usize| w[i].saturating_sub(self.waits[i]) as f64 / 1e9 / dt > 0.3;
+        let cpu = os::process_cpu_time();
+        let cpu_percent =
+            (cpu.saturating_sub(self.cpu)).as_secs_f64() / dt / os::logical_cpus() as f64 * 100.0;
+        let cap = l.cpu_percent.load(Relaxed) as f64;
+        let mut limited_by = Vec::new();
+        if busy(0) {
+            limited_by.push("download cap");
+        }
+        if busy(1) {
+            limited_by.push("disk cap");
+        }
+        if cap > 0.0 && cpu_percent >= cap * 0.85 {
+            limited_by.push("CPU cap");
+        }
+        if busy(2) && limited_by.is_empty() {
+            limited_by.push("extraction speed");
+        }
+        let (r, u, d) = (
+            p.received.load(Relaxed),
+            p.uploaded.load(Relaxed),
+            disk_bytes(p),
+        );
+        let inst = [
+            r.saturating_sub(self.received) as f64 / dt,
+            u.saturating_sub(self.uploaded) as f64 / dt,
+            d.saturating_sub(self.disk) as f64 / dt,
+        ];
+        for (s, i) in self.smooth.iter_mut().zip(inst) {
+            *s = if *s == 0.0 { i } else { *s * 0.7 + i * 0.3 };
+        }
+        *self = Self {
+            at: now,
+            waits: w,
+            cpu,
+            received: r,
+            uploaded: u,
+            disk: d,
+            smooth: self.smooth,
+        };
+        Usage {
+            net_bps: self.smooth[0],
+            up_bps: self.smooth[1],
+            disk_bps: self.smooth[2],
+            cpu_percent,
+            ram: rivet_platform::process::memory_stats().private_bytes,
+            connections: p.connections.load(Relaxed),
+            limited_by,
+        }
+    }
+}
+
 /// Parse `--cores` values: "8-15", "0,2,4-6", or "!0-3" (all except).
 pub fn parse_cores(s: &str) -> Result<Vec<usize>, String> {
     let (neg, body) = match s.strip_prefix('!') {

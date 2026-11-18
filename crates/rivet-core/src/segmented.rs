@@ -619,6 +619,7 @@ impl<'a> Ctx<'_, 'a> {
                         break;
                     }
                     Ok(n) => {
+                        progress.mark_received(*pos + fill as u64, n as u64);
                         fill += n;
                         progress.received.fetch_add(n as u64, Relaxed);
                         slot.last_read_ms.store(self.now_ms(), Relaxed);

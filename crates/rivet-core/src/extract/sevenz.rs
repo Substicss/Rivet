@@ -105,6 +105,7 @@ pub fn extract_7z(
             })
             .collect();
         sink.check_space(names.iter().map(|(n, s)| (n.as_str(), *s)))?;
+        sink.prefill(names.iter().map(|(n, s)| (n.as_str(), *s)));
         let mut failure: Option<Error> = None;
         let r = ar.for_each_entries(|e, r| match entry(e, r, &mut sink, &mut warn) {
             Ok(()) => Ok(true),

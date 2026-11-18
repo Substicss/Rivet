@@ -1093,6 +1093,11 @@ fn finish<'a>(
     progress.resumed_from.store(resumed, Relaxed);
     progress.written.store(resumed, Relaxed);
     progress.verified.store(0, Relaxed);
+    progress.map.clear();
+    for &(a, b) in done.ranges() {
+        progress.mark_received(a, b - a);
+        progress.mark_written(a, b - a);
+    }
 
     let max_conns = spec.max_connections.clamp(1, MAX_CONNECTIONS) as usize;
     let segmented = link.is_some()
@@ -1609,6 +1614,7 @@ fn download_streaming(job: Job<'_>, created_dest: bool, started: Instant) -> Res
         .store(total.unwrap_or(crate::progress::UNKNOWN), Relaxed);
     progress.resumed_from.store(0, Relaxed);
     progress.written.store(0, Relaxed);
+    progress.map.clear();
     let log_path = extract_log_path(dest, &spec.url);
     if log_path.exists() {
         (job.events)(Event::Info(
@@ -2041,6 +2047,7 @@ fn pump<S: io::Read + io::Write>(
                     break;
                 }
                 Ok(n) => {
+                    progress.mark_received(*offset + fill as u64, n as u64);
                     fill += n;
                     progress.received.fetch_add(n as u64, Relaxed);
                     limits.download.take(n as u64, control);
@@ -2098,6 +2105,7 @@ fn writer_loop(
                 write_all_at(file, &buf[..len], offset)?;
                 written.lock().unwrap().insert(offset, offset + len as u64);
                 progress.written.fetch_add(len as u64, Relaxed);
+                progress.mark_written(offset, len as u64);
                 match &to_verifier {
                     Some(v) => {
                         if v.send(Msg::Data { offset, len, buf }).is_err() {
@@ -2118,6 +2126,7 @@ fn writer_loop(
             Msg::Reset => {
                 written.lock().unwrap().clear();
                 progress.written.store(0, Relaxed);
+                progress.map.clear();
                 state.done.clear();
                 state.save_atomic(spath)?;
                 if let Some(v) = &to_verifier {

@@ -12,6 +12,7 @@
 use crate::control::Control;
 use crate::download::{Overwrite, STATE_DIR, human};
 use crate::error::{Error, ErrorKind, Result};
+use crate::items::{ItemStage, Items};
 use crate::pool::{AlignedBuf, BufferPool};
 use crate::progress::Progress;
 use crate::route::{Place, Router};
@@ -44,6 +45,7 @@ enum WMsg {
         id: u64,
         mtime: Option<SystemTime>,
         log_line: String,
+        item: Option<u32>,
     },
 }
 
@@ -52,10 +54,13 @@ struct Shared {
     log: Mutex<Option<File>>,
     /// Set on rollback/suspend so writers stop pacing for a disk cap.
     stop: Control,
+    /// Per-file table for UIs (stage Done once the file is closed).
+    items: Option<Arc<Items>>,
 }
 
 struct Cur {
     id: u64,
+    item: Option<u32>,
     w: usize,
     buf: Option<AlignedBuf>,
     fill: usize,
@@ -199,6 +204,7 @@ impl<'a> OutputSink<'a> {
             err: Mutex::new(None),
             log: Mutex::new(log),
             stop: Control::new(),
+            items: progress.items.clone(),
         });
         let pool = BufferPool::new(CHUNK, writers * 4 + 4);
         let mut txs = Vec::new();
@@ -371,8 +377,10 @@ impl<'a> OutputSink<'a> {
         let full = match self.router.place(&slash(rel)) {
             Place::Skip => {
                 self.stats.skipped_selection += 1;
+                let item = self.item(rel, size, ItemStage::Skipped);
                 self.cur = Some(Cur {
                     id: u64::MAX,
+                    item,
                     w: 0,
                     buf: None,
                     fill: 0,
@@ -392,6 +400,7 @@ impl<'a> OutputSink<'a> {
             self.ensure_dir(&parent)?;
         }
         let mut discard = false;
+        let resumed_before = self.stats.skipped_resumed;
         let mut target = full.clone();
         let ours_before = self.prev_done.get(key).map(|(_, s)| *s);
         let meta = fs::symlink_metadata(&full).ok();
@@ -446,6 +455,18 @@ impl<'a> OutputSink<'a> {
             self.created.push(full.clone());
             self.created_set.insert(full.clone());
         }
+        let item = self.item(
+            rel,
+            size,
+            match (discard, self.stats.skipped_resumed > resumed_before) {
+                (false, _) => ItemStage::Extract,
+                (true, true) => ItemStage::Done,
+                (true, false) => ItemStage::Skipped,
+            },
+        );
+        if let (Some(i), Some(items), true) = (item, &self.shared.items, discard) {
+            items.set_done(i, size.unwrap_or(0));
+        }
         let id = self.next_id;
         self.next_id += 1;
         let w = (id as usize) % self.txs.len();
@@ -468,6 +489,7 @@ impl<'a> OutputSink<'a> {
         }
         self.cur = Some(Cur {
             id,
+            item,
             w,
             buf: None,
             fill: 0,
@@ -478,6 +500,24 @@ impl<'a> OutputSink<'a> {
             discard,
         });
         Ok(!discard)
+    }
+
+    /// The per-file row for `rel` (when a UI keeps the table).
+    fn item(&self, rel: &Path, size: Option<u64>, stage: ItemStage) -> Option<u32> {
+        let items = self.shared.items.as_ref()?;
+        let i = items.find_or_push(&slash(rel), size.unwrap_or(0));
+        items.set_stage(i, stage);
+        Some(i)
+    }
+
+    /// List the archive's files up front (zip index, 7z header), unless the
+    /// table already has rows.
+    pub fn prefill<'e>(&self, files: impl IntoIterator<Item = (&'e str, u64)>) {
+        if let Some(items) = &self.shared.items
+            && items.is_empty()
+        {
+            items.prefill(files);
+        }
     }
 
     fn send(&self, w: usize, m: WMsg) -> Result<()> {
@@ -516,6 +556,9 @@ impl<'a> OutputSink<'a> {
         cur.fill += n;
         cur.written += n as u64;
         self.progress.extracted_bytes.fetch_add(n as u64, Relaxed);
+        if let (Some(i), Some(items), false) = (cur.item, &self.shared.items, cur.discard) {
+            items.add_done(i, n as u64);
+        }
         if cur.fill == buf.len() {
             self.flush_buf()?;
         }
@@ -548,12 +591,16 @@ impl<'a> OutputSink<'a> {
                 cur.written,
                 cur.rel.to_string_lossy().replace('\\', "/")
             );
+            if let (Some(i), Some(items)) = (cur.item, &self.shared.items) {
+                items.set_stage(i, ItemStage::Write);
+            }
             self.send(
                 cur.w,
                 WMsg::Close {
                     id: cur.id,
                     mtime: cur.mtime,
                     log_line: line,
+                    item: cur.item,
                 },
             )?;
             self.stats.files += 1;
@@ -801,6 +848,7 @@ fn writer(
                 id,
                 mtime,
                 log_line,
+                item,
             } => {
                 if let Some(o) = open.remove(&id) {
                     let r = (|| {
@@ -818,8 +866,16 @@ fn writer(
                             if let Some(l) = shared.log.lock().unwrap().as_mut() {
                                 let _ = l.write_all(log_line.as_bytes());
                             }
+                            if let (Some(i), Some(items)) = (item, &shared.items) {
+                                items.set_stage(i, ItemStage::Done);
+                            }
                         }
-                        Err(e) => fail(&o.path, e),
+                        Err(e) => {
+                            if let (Some(i), Some(items)) = (item, &shared.items) {
+                                items.set_stage(i, ItemStage::Failed);
+                            }
+                            fail(&o.path, e)
+                        }
                     }
                 }
                 failed.remove(&id);

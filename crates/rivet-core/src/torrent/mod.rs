@@ -242,6 +242,130 @@ pub struct TorrentOutcome {
     pub warnings: Vec<String>,
 }
 
+/// Where each torrent file goes, for a spec's picks, routes and overwrite
+/// policy. No network: used when opening and when the picks change.
+fn place_files(
+    spec: &TorrentSpec,
+    raw: &[(String, u64, bool)],
+    name: &str,
+    multi: bool,
+) -> Result<Placed> {
+    let real: Vec<usize> = (0..raw.len()).filter(|&i| !raw[i].2).collect();
+    let archive = if spec.extract && real.len() == 1 {
+        archive_kind(&raw[real[0]].0)
+    } else {
+        None
+    };
+    let root = if multi && archive.is_none() {
+        spec.dest_dir.join(name)
+    } else {
+        spec.dest_dir.clone()
+    };
+    let router = Router {
+        dest: root.clone(),
+        rules: spec.rules.clone(),
+        select: spec.select.clone(),
+        link: spec.link,
+    };
+
+    let mut files = Vec::with_capacity(raw.len());
+    let mut seen: HashMap<String, String> = HashMap::new();
+    let mut existing = Vec::new();
+    for (path, len, padding) in raw.iter().cloned() {
+        let mut f = TorrentFile {
+            path,
+            len,
+            selected: false,
+            dest: None,
+            padding,
+            exists: false,
+        };
+        if !padding {
+            let place = match archive {
+                // The archive itself is always fetched; the picker and
+                // routes apply to what is inside it.
+                Some(_) => Place::At {
+                    root: spec.dest_dir.clone(),
+                    rel: PathBuf::from(&f.path),
+                    rule: None,
+                },
+                None => router.place(&f.path),
+            };
+            if let Some(full) = place.full() {
+                f.selected = true;
+                let keep = archive.is_none() || spec.keep_archive;
+                if keep {
+                    let key = full.to_string_lossy().to_lowercase();
+                    if let Some(other) = seen.insert(key, f.path.clone()) {
+                        return Err(Error::new(
+                            ErrorKind::Usage,
+                            format!(
+                                "\"{other}\" and \"{}\" would both be installed as {}. Route one of them elsewhere",
+                                f.path,
+                                full.display()
+                            ),
+                        ));
+                    }
+                    if full.exists() {
+                        match spec.overwrite {
+                            Overwrite::Replace => {}
+                            Overwrite::Skip => {
+                                f.exists = true;
+                                f.selected = false;
+                            }
+                            Overwrite::Fail => existing.push(full.clone()),
+                        }
+                    }
+                    if !f.exists {
+                        f.dest = Some(full);
+                    }
+                }
+            }
+        }
+        files.push(f);
+    }
+    if let Some(first) = existing.first() {
+        return Err(Error::new(
+            ErrorKind::Exists,
+            format!(
+                "{} already exists{}. Use --overwrite to replace, or --skip-existing to keep what is there",
+                first.display(),
+                match existing.len() {
+                    1 => String::new(),
+                    n => format!(" (and {} more files)", n - 1),
+                }
+            ),
+        ));
+    }
+    let selected_bytes = files.iter().filter(|f| f.selected).map(|f| f.len).sum();
+    if !files.iter().any(|f| f.selected) {
+        let why = if files.iter().any(|f| f.exists) {
+            "every selected file already exists"
+        } else {
+            "the include/exclude patterns match none of its files"
+        };
+        return Err(Error::new(
+            ErrorKind::Usage,
+            format!("Nothing to download from this torrent: {why}"),
+        ));
+    }
+    Ok(Placed {
+        files,
+        root,
+        archive,
+        router,
+        selected_bytes,
+    })
+}
+
+struct Placed {
+    files: Vec<TorrentFile>,
+    root: PathBuf,
+    archive: Option<ArchiveKind>,
+    router: Router,
+    selected_bytes: u64,
+}
+
 /// A torrent whose metadata is in, ready to download.
 pub struct Torrent {
     rt: tokio::runtime::Runtime,
@@ -251,6 +375,9 @@ pub struct Torrent {
     torrent_bytes: Vec<u8>,
     trackers: Vec<String>,
     seen_peers: Vec<SocketAddr>,
+    /// (path, length, padding) per torrent file, for re-planning.
+    raw: Vec<(String, u64, bool)>,
+    multi: bool,
 }
 
 fn bps(v: u64) -> Option<NonZeroU32> {
@@ -458,105 +585,13 @@ impl Torrent {
             raw.push((path, fd.len, padding));
         }
 
-        let real: Vec<usize> = (0..raw.len()).filter(|&i| !raw[i].2).collect();
-        let archive = if spec.extract && real.len() == 1 {
-            archive_kind(&raw[real[0]].0)
-        } else {
-            None
-        };
-        let root = if multi && archive.is_none() {
-            spec.dest_dir.join(&name)
-        } else {
-            spec.dest_dir.clone()
-        };
-        let router = Router {
-            dest: root.clone(),
-            rules: spec.rules.clone(),
-            select: spec.select.clone(),
-            link: spec.link,
-        };
-
-        let mut files = Vec::with_capacity(raw.len());
-        let mut seen: HashMap<String, String> = HashMap::new();
-        let mut existing = Vec::new();
-        for (path, len, padding) in raw {
-            let mut f = TorrentFile {
-                path,
-                len,
-                selected: false,
-                dest: None,
-                padding,
-                exists: false,
-            };
-            if !padding {
-                let place = match archive {
-                    // The archive itself is always fetched; the picker and
-                    // routes apply to what is inside it.
-                    Some(_) => Place::At {
-                        root: spec.dest_dir.clone(),
-                        rel: PathBuf::from(&f.path),
-                        rule: None,
-                    },
-                    None => router.place(&f.path),
-                };
-                if let Some(full) = place.full() {
-                    f.selected = true;
-                    let keep = archive.is_none() || spec.keep_archive;
-                    if keep {
-                        let key = full.to_string_lossy().to_lowercase();
-                        if let Some(other) = seen.insert(key, f.path.clone()) {
-                            return Err(Error::new(
-                                ErrorKind::Usage,
-                                format!(
-                                    "\"{other}\" and \"{}\" would both be installed as {}. Route one of them elsewhere",
-                                    f.path,
-                                    full.display()
-                                ),
-                            ));
-                        }
-                        if full.exists() {
-                            match spec.overwrite {
-                                Overwrite::Replace => {}
-                                Overwrite::Skip => {
-                                    f.exists = true;
-                                    f.selected = false;
-                                }
-                                Overwrite::Fail => existing.push(full.clone()),
-                            }
-                        }
-                        if !f.exists {
-                            f.dest = Some(full);
-                        }
-                    }
-                }
-            }
-            files.push(f);
-        }
-        if let Some(first) = existing.first() {
-            return Err(Error::new(
-                ErrorKind::Exists,
-                format!(
-                    "{} already exists{}. Use --overwrite to replace, or --skip-existing to keep what is there",
-                    first.display(),
-                    match existing.len() {
-                        1 => String::new(),
-                        n => format!(" (and {} more files)", n - 1),
-                    }
-                ),
-            ));
-        }
-        let selected_bytes = files.iter().filter(|f| f.selected).map(|f| f.len).sum();
-        if !files.iter().any(|f| f.selected) {
-            let why = if files.iter().any(|f| f.exists) {
-                "every selected file already exists"
-            } else {
-                "the include/exclude patterns match none of its files"
-            };
-            return Err(Error::new(
-                ErrorKind::Usage,
-                format!("Nothing to download from this torrent: {why}"),
-            ));
-        }
+        let Placed {
+            files,
+            root,
+            archive,
+            router,
+            selected_bytes,
+        } = place_files(&spec, &raw, &name, multi)?;
         let plan = TorrentPlan {
             name,
             info_hash,
@@ -580,6 +615,8 @@ impl Torrent {
             listen: spec.listen,
         };
         Ok(Torrent {
+            raw,
+            multi,
             rt,
             session,
             seen_peers: lo.seen_peers,
@@ -588,6 +625,22 @@ impl Torrent {
             torrent_bytes,
             trackers,
         })
+    }
+
+    /// Change picks, routes, overwrite or extraction settings after the
+    /// metadata is in, without fetching it again. On error the plan is
+    /// unchanged.
+    pub fn reselect(&mut self, change: impl FnOnce(&mut TorrentSpec)) -> Result<()> {
+        let mut spec = self.spec.clone();
+        change(&mut spec);
+        let p = place_files(&spec, &self.raw, &self.plan.name, self.multi)?;
+        self.plan.files = p.files;
+        self.plan.root = p.root;
+        self.plan.archive = p.archive;
+        self.plan.router = p.router;
+        self.plan.selected_bytes = p.selected_bytes;
+        self.spec = spec;
+        Ok(())
     }
 
     /// Download the picked files (and extract, and seed, as asked).
@@ -606,6 +659,7 @@ impl Torrent {
             torrent_bytes,
             trackers,
             seen_peers,
+            ..
         } = self;
         let state_dir = spec.dest_dir.join(STATE_DIR);
         let scratch = state_dir.join(format!(
@@ -825,6 +879,24 @@ impl Ctx<'_> {
             .archive
             .and_then(|_| plan.files.iter().position(|f| f.selected));
         let streaming = matches!(plan.archive, Some(ArchiveKind::Zip | ArchiveKind::Stream));
+        // Per-file rows for UIs: the torrent's files (an archive torrent's
+        // rows come from the extractor instead).
+        let rows: Vec<Option<u32>> = match (&progress.items, plan.archive) {
+            (Some(items), None) => plan
+                .files
+                .iter()
+                .map(|f| {
+                    (!f.padding).then(|| {
+                        let i = items.find_or_push(&f.path, f.len);
+                        if !f.selected {
+                            items.set_stage(i, crate::items::ItemStage::Skipped);
+                        }
+                        i
+                    })
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
         let mut rates = Rates::default();
         let mut live_seen = false;
         let mut peak_peers = 0u32;
@@ -860,6 +932,23 @@ impl Ctx<'_> {
                     ));
                 }
                 progress.written.store(st.progress_bytes, Relaxed);
+                if let Some(items) = &progress.items {
+                    for (fi, row) in rows.iter().enumerate() {
+                        let (Some(row), Some(&done)) = (row, st.file_progress.get(fi)) else {
+                            continue;
+                        };
+                        let f = &plan.files[fi];
+                        if !f.selected {
+                            continue;
+                        }
+                        items.set_done(*row, done);
+                        if done >= f.len {
+                            items.set_stage(*row, crate::items::ItemStage::Done);
+                        } else if done > 0 {
+                            items.set_stage(*row, crate::items::ItemStage::Download);
+                        }
+                    }
+                }
                 progress.uploaded.store(st.uploaded_bytes, Relaxed);
                 match st.state {
                     TorrentStatsState::Initializing { .. } => {

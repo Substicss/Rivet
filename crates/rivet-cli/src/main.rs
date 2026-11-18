@@ -1049,59 +1049,25 @@ fn progress_loop(
     limits: &rivet_core::limits::Limits,
     peers: bool,
 ) {
-    let ncpu = rivet_platform::limits::logical_cpus() as f64;
-    let waits = |l: &rivet_core::limits::Limits| {
-        [
-            l.download.waited_ns.load(Ordering::Relaxed),
-            l.disk.waited_ns.load(Ordering::Relaxed),
-            l.window_wait_ns.load(Ordering::Relaxed),
-        ]
-    };
-    let mut last_wait = waits(limits);
-    let mut last_cpu = rivet_platform::limits::process_cpu_time();
+    let mut mon = rivet_core::limits::Monitor::new(limits, progress);
     let interval = if out.tty {
         Duration::from_millis(200)
     } else {
         Duration::from_secs(5)
     };
-    let mut last = (Instant::now(), 0u64);
-    let mut rate = 0.0f64;
+    let mut last = Instant::now();
     while !done.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(100));
         let now = Instant::now();
-        if now - last.0 < interval {
+        if now - last < interval {
             continue;
         }
+        last = now;
         let snap = progress.snapshot();
-        let dt = (now - last.0).as_secs_f64();
-        // What is holding the job back right now?
-        let w = waits(limits);
-        let busy = |i: usize| (w[i] - last_wait[i]) as f64 / 1e9 / dt > 0.3;
-        let cpu_now = rivet_platform::limits::process_cpu_time();
-        let cpu_use = (cpu_now - last_cpu).as_secs_f64() / dt / ncpu * 100.0;
-        let cap = limits.cpu_percent.load(Ordering::Relaxed) as f64;
-        let mut limited = Vec::new();
-        if busy(0) {
-            limited.push("download cap");
-        }
-        if busy(1) {
-            limited.push("disk cap");
-        }
-        if cap > 0.0 && cpu_use >= cap * 0.85 {
-            limited.push("CPU cap");
-        }
-        if busy(2) && limited.is_empty() {
-            limited.push("extraction speed");
-        }
-        last_wait = w;
-        last_cpu = cpu_now;
-        let inst = (snap.received.saturating_sub(last.1)) as f64 / dt;
-        rate = if rate == 0.0 {
-            inst
-        } else {
-            rate * 0.7 + inst * 0.3
-        };
-        last = (now, snap.received);
+        // Rates, and what is holding the job back right now.
+        let u = mon.sample(limits, progress);
+        let limited = u.limited_by;
+        let rate = u.net_bps;
         if snap.stage == Stage::Seeding {
             out.progress(&format!(
                 "  seeding: {} uploaded  [{} peers]  | RAM {}",

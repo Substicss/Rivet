@@ -325,6 +325,19 @@ pub fn extract_from(
         control,
         progress,
     )?;
+    if let Some(cd) = cd {
+        let names: Vec<(String, u64)> = cd
+            .iter()
+            .filter(|e| !e.dir)
+            .filter_map(|e| {
+                path::safe_path(&e.name)
+                    .ok()
+                    .flatten()
+                    .map(|p| (slash(&p.rel), e.usize))
+            })
+            .collect();
+        sink.prefill(names.iter().map(|(n, s)| (n.as_str(), *s)));
+    }
     let mut warn = Vec::new();
     match run(
         input,

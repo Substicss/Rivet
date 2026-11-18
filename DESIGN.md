@@ -81,8 +81,7 @@ later in the doc that disagrees.
 | `rivet-core` | job model, pipeline stages, decoders, router, limiter, scheduler, state/resume, presets. No UI. Platform-neutral except behind traits |
 | `rivet-platform` | traits `FileSink`, `StorageInfo`, `ProcessLimits`, `Elevation`, `SystemSignals` (fullscreen, battery, metered) + `windows/` impl (windows-sys). Linux impl later |
 | `rivet-core::torrent` | thin adapter over librqbit, behind the `torrent` feature (`full` build only); planned as its own crate, built as a module (see 5f) |
-| `rivet-ui-win32` | native window, owner-drawn controls, process bar, virtual list |
-| `rivet` (bin, GUI subsystem) | GUI entry point |
+| `rivet-gui` (bin `rivet`, GUI subsystem) | native window, owner-drawn process bar and controls, virtual list (built in (g) as one crate; see 5g) |
 | `rivet-cli` (bin, console subsystem) | CLI / silent / dry-run entry point |
 | `xtask` / `bench/` | release build script, size check, benchmark harness, local test server |
 
@@ -688,6 +687,96 @@ Known limits and trade-offs:
 * After a stop, an archive torrent's extraction restarts reading the archive
   from the start (the downloaded part is local by then). It keeps a resume
   log like a local extraction, but this path doesn't have its own test yet.
+
+## 5g. Milestone (g): native GUI (built)
+
+* **Where:** `crates/rivet-gui` (the `rivet` binary), plain Win32 through
+  windows-sys. It replaced the separate `rivet-ui-win32` crate planned in
+  section 1. With `--features torrent` (the full build) the GUI also takes
+  magnet links and .torrent files.
+* **Layout (Rufus-style, one small window):** source field (paste, Browse,
+  or drop a file), the host and security line shown before anything starts,
+  destination, an options row (profile, extract, keep archive, link folders,
+  overwrite policy, and DHT / seed for torrents), the file process bar, a
+  two-line status, and a big Start button. Details and Limits expand below.
+* **Controls:** standard Win32 controls where they bring behaviour for free
+  (text input with IME and screen readers, dropdowns, sliders, the virtual
+  list, the checkbox tree), themed for dark and light mode. Owner-drawn
+  where the look matters: the process bar, the toggles, the tabs, the
+  buttons, the usage meters. Dark mode follows the system setting
+  (registry, `WM_SETTINGCHANGE`); dark title bar through DWM; dark control
+  themes through `SetWindowTheme` and uxtheme's app mode (silently light on
+  Windows versions without it).
+* **File process bar:** one block per file, width by size, coloured by
+  stage (waiting, downloading, extracting, writing, done, skipped, failed)
+  and filled by progress. A raw single file is shown as 512 chunks of the
+  download (arrived, on disk, verified). For an archive that streams over
+  HTTP, a thin band along the top shows which parts of the archive have
+  arrived, so parallel connections are visible. Rendered into a pixel buffer
+  and drawn with one `SetDIBitsToDevice` call. With 500k files, each pixel
+  column is drawn once.
+* **Engine support** (`rivet-core`):
+  - `items.rs`: the byte map (512 blocks, always on, about 8 KB) and an
+    opt-in per-file table (`Progress::with_items`). The extraction sink and
+    the torrent job fill the table; the CLI doesn't pay for it.
+  - `limits::Monitor`: live rates, CPU, RAM and the "limited by" hint,
+    shared by the CLI progress line and the GUI meters.
+  - `Selection::skip`: exact paths left out by the checkbox tree, checked
+    per path component (fast with hundreds of thousands of entries).
+  - `Torrent::reselect`: change picks and routes after the metadata is in,
+    without fetching it again.
+* **Details panel:**
+  - Files: virtual list (`LVS_OWNERDATA`; rows are drawn on demand, so 500k+
+    entries cost nothing extra), columns name, size, destination, stage and
+    speed; click a header to sort, type to filter; live totals and per-stage
+    counts. After the job it is the install report, exportable to CSV, with
+    Open folder.
+  - Pick files: folder tree with tri-state checkboxes, filled lazily as
+    folders open. Unchecked files aren't installed, and for torrents not
+    downloaded.
+  - Routes & layout: one rule per line, and a live preview of what goes
+    where, per target folder and per drive, with space checks.
+* **Limits panel:** a slider, a number field and a live meter per limit
+  (download, upload, disk, CPU, RAM, threads, connections), plus the profile
+  dropdown. Changes apply to the running job within a second. The status
+  line names the bottleneck ("Limited by download cap").
+* **Behaviour:** redraws at most 10 times a second from the shared progress
+  counters; the job runs on a worker thread. Enter looks a source up or
+  starts; Tab moves through the controls; mnemonics on every button. No
+  modal dialogs except the file and folder pickers the user opens; errors go
+  to the status line with what to do next. A link on the clipboard at start
+  fills the source field, but nothing is contacted until the user presses
+  Enter. Pause keeps partial data (Resume continues), Cancel rolls back.
+  Closing the window during a job pauses it first.
+* **Start-up and memory:** the Details and Limits panels are created the
+  first time they open; the window is created at its final size; control
+  moves are batched (`DeferWindowPos`); DLLs needed only later (the shell,
+  COM, file dialogs, the TLS stack) are delay-loaded; the working set is
+  trimmed after a job and when minimised. `RIVET_GUI_PROBE=<file>` records
+  start-up milestones and idle memory. Both measured within the spec's
+  budgets on the development machine (numbers in the milestone report).
+* **Size:** the torrent engine's dependencies are built with opt-level "s"
+  (the spec's "3 for hot paths, s for the rest"); Rivet's own I/O, hashing
+  and decompression stay at 3. That keeps the full build's exes near 5 MiB.
+* **Testing:** unit tests for the bar renderer, the list model (sort,
+  filter, CSV), the picker tree and the slider scales. End-to-end tests run
+  `rivet.exe` with `--start --exit-when-done` (it opens without taking the
+  keyboard focus): a local archive, HTTP with extraction (snapshot taken
+  mid-job), a plain file, error exit codes, and the start-up probe.
+  `--snapshot FILE.bmp` captures the window for visual checks.
+
+Known limits and trade-offs:
+* `ws2_32.dll` can't be delay-loaded: the standard library and windows-sys
+  both import it, and MSVC's delay-load helper faults on the second import
+  table for the same DLL.
+* Windows' text-input services (needed for IME input) load with the first
+  text field and make up a good part of the idle working set; Rivet's own
+  private memory at idle is a few MB.
+* Pause/Resume uses the engine's resume path: Resume starts the job again
+  and continues from the data on disk.
+* Moved to (h), as planned there: the job queue, presets, the elevated
+  helper for protected folders, installing from a folder, shutdown/sleep
+  when done, and verify/repair.
 
 ## 6. Build environment
 * Rust stable, `x86_64-pc-windows-msvc` target, with Visual Studio 2022 Build

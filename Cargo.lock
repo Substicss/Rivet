@@ -2327,7 +2327,10 @@ name = "rivet-gui"
 version = "0.1.0"
 dependencies = [
  "rivet-core",
+ "rivet-platform",
+ "rivet-testserver",
  "windows-sys 0.61.2",
+ "zip",
 ]
 
 [[package]]

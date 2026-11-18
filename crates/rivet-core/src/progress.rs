@@ -70,6 +70,10 @@ pub struct Progress {
     pub extracted_bytes: AtomicU64,
     /// Bytes sent to other peers (torrents).
     pub uploaded: AtomicU64,
+    /// Which parts of the source have arrived / are on disk.
+    pub map: crate::items::ByteMap,
+    /// Per-file table, when a UI asked for it ([`Progress::with_items`]).
+    pub items: Option<std::sync::Arc<crate::items::Items>>,
     stage: AtomicU8,
 }
 
@@ -87,6 +91,8 @@ impl Default for Progress {
             extracted_files: AtomicU64::new(0),
             extracted_bytes: AtomicU64::new(0),
             uploaded: AtomicU64::new(0),
+            map: Default::default(),
+            items: None,
             stage: AtomicU8::new(0),
         }
     }
@@ -109,6 +115,23 @@ pub struct Snapshot {
 }
 
 impl Progress {
+    /// Progress that also keeps the per-file table (for UIs).
+    pub fn with_items() -> Self {
+        Self {
+            items: Some(Default::default()),
+            ..Default::default()
+        }
+    }
+    /// Source bytes `[off, off + len)` arrived.
+    #[inline]
+    pub fn mark_received(&self, off: u64, len: u64) {
+        self.map.received(self.total.load(Relaxed), off, len);
+    }
+    /// Source bytes `[off, off + len)` are on disk.
+    #[inline]
+    pub fn mark_written(&self, off: u64, len: u64) {
+        self.map.written(self.total.load(Relaxed), off, len);
+    }
     pub fn set_stage(&self, s: Stage) {
         self.stage.store(s as u8, Relaxed);
     }

@@ -31,7 +31,7 @@ const LITE: Variant = Variant {
 const FULL: Variant = Variant {
     name: "full",
     budget: 6 * MIB,
-    features: &["--features", "rivet-cli/torrent"],
+    features: &["--features", "rivet-cli/torrent,rivet-gui/torrent"],
     target_dir: "target/full",
 };
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -119,7 +119,7 @@ const PLAYER_README: &str = "\
 Rivet {VERSION}: fast, resumable downloads straight to their destination
 ======================================================================
 
-rivet.exe      Graphical app (placeholder until the GUI milestone)
+rivet.exe      The app: paste a link or drop a file, choose a folder, press Start
 rivet-cli.exe  Command-line tool
 
 Quick start (Command Prompt or PowerShell, in this folder):

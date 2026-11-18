@@ -166,6 +166,7 @@ fn include_and_exclude_pick_components() {
         select: Selection {
             include: parse_list("bin/**;readme.txt").unwrap(),
             exclude: parse_list("*.pdb").unwrap(),
+            ..Default::default()
         },
         ..Default::default()
     };

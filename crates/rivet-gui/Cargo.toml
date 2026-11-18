@@ -4,11 +4,41 @@ description = "Rivet native Win32 GUI (GUI subsystem)"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+build = "build.rs"
 
 [[bin]]
 name = "rivet"
 path = "src/main.rs"
 
+[features]
+# The `full` build: torrents and magnet links.
+torrent = ["rivet-core/torrent"]
+
 [dependencies]
 rivet-core = { path = "../rivet-core" }
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+rivet-platform = { path = "../rivet-platform" }
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_Xps",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+rivet-testserver = { path = "../rivet-testserver" }
+zip = { version = "9.6.1", default-features = false, features = ["deflate"] }

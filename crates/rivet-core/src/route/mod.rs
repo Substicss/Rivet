@@ -41,20 +41,36 @@ impl Rule {
     }
 }
 
-/// Which entries to install (`--include` / `--exclude`).
+/// Which entries to install (`--include` / `--exclude`, or the GUI's
+/// checkbox tree).
 #[derive(Clone, Debug, Default)]
 pub struct Selection {
     pub include: Vec<Glob>,
     pub exclude: Vec<Glob>,
+    /// Exact files and folders left out (lower-case, `/`-separated). A folder
+    /// covers everything inside it. Checked per path component, so it stays
+    /// fast with hundreds of thousands of entries.
+    pub skip: std::sync::Arc<std::collections::HashSet<String>>,
 }
 
 impl Selection {
     pub fn is_all(&self) -> bool {
-        self.include.is_empty() && self.exclude.is_empty()
+        self.include.is_empty() && self.exclude.is_empty() && self.skip.is_empty()
     }
     pub fn wants(&self, path: &str) -> bool {
         (self.include.is_empty() || self.include.iter().any(|g| g.matches(path)))
             && !self.exclude.iter().any(|g| g.matches(path))
+            && !self.skipped(path)
+    }
+    fn skipped(&self, path: &str) -> bool {
+        if self.skip.is_empty() {
+            return false;
+        }
+        let p = path.trim_matches('/').to_lowercase();
+        p.char_indices()
+            .filter(|&(_, c)| c == '/')
+            .any(|(i, _)| self.skip.contains(&p[..i]))
+            || self.skip.contains(&p)
     }
 }
 
@@ -194,6 +210,29 @@ mod tests {
             at(&r, "assets/tool.exe"),
             r"C:\Program Files\App\assets\tool.exe"
         );
+    }
+
+    #[test]
+    fn skip_set_covers_files_and_folders() {
+        let mut r = router(&[]);
+        r.select.skip = std::sync::Arc::new(
+            ["docs".to_string(), "bin/tool.exe".to_string()]
+                .into_iter()
+                .collect(),
+        );
+        assert_eq!(
+            r.place("Docs/a/readme.txt"),
+            Place::Skip,
+            "case-insensitive"
+        );
+        assert_eq!(r.place("docs"), Place::Skip);
+        assert_eq!(r.place("bin/tool.exe"), Place::Skip);
+        assert!(r.place("bin/game.exe").full().is_some());
+        assert!(
+            r.place("docsx/a.txt").full().is_some(),
+            "prefix of a name isn't a folder"
+        );
+        assert!(!r.select.is_all());
     }
 
     #[test]

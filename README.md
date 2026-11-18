@@ -7,26 +7,65 @@ with no temporary archive. It resumes after crashes and reboots and verifies
 everything as it goes. There is no browser engine and no runtime, just two
 small static executables.
 
-> **Status: milestone (f) of 8.** HTTP(S) downloads with resume, parallel
+> **Status: milestone (g) of 8.** HTTP(S) downloads with resume, parallel
 > segments and mirrors; streaming extraction of zip, tar, tar.gz/xz/zst,
 > .gz/.xz/.zst and 7z; routing rules and a component picker; resource
 > limits and profiles; torrents and magnet links with file selection (full
-> build). The GUI follows in a later milestone (see [DESIGN.md](DESIGN.md)).
+> build); the native GUI. Polish, presets and the rest follow in (h) (see
+> [DESIGN.md](DESIGN.md)).
 
 ## Executables
 
 | file | what | lite build | full build |
 |---|---|---|---|
-| `rivet-cli.exe` | console / silent / scripted use | about 1.6 MiB | about 6.0 MiB |
-| `rivet.exe` | GUI (placeholder until milestone (g)) | about 0.2 MiB | about 0.2 MiB |
+| `rivet.exe` | the app (GUI) | about 1.7 MiB | about 5.2 MiB |
+| `rivet-cli.exe` | console / silent / scripted use | about 1.6 MiB | about 5.0 MiB |
 
 The **lite** build does HTTP(S) and archives. The **full** build adds
 BitTorrent and magnet links (through [librqbit](https://github.com/ikatson/rqbit)).
 
 Both are statically linked against the C runtime and depend only on Windows
-system DLLs (kernel32, ws2_32, secur32, crypt32, psapi).
+system DLLs.
 
-## Usage
+## The app (rivet.exe)
+
+Paste a link (or a magnet link, a `.torrent`, an archive path), or drop a
+file on the window or the exe. Rivet looks it up and shows the host first,
+in plain sight, with whether the connection is encrypted; then the size,
+whether it can resume, and the free space on the target drive. Choose where
+to install and press **Start**.
+
+* **The file process bar** isn't a plain progress bar: every file is a
+  block, as wide as its size, that fills and changes colour as it moves
+  through download, extract, write and done. A single big file is shown as
+  chunks (arrived, on disk, verified). While an archive streams in, a thin
+  band along the top shows which parts have arrived, one stripe per
+  connection.
+* **Details** lists every file (smooth with hundreds of thousands): name,
+  size, where it goes, its stage and its speed. Click a column to sort, type
+  to filter. After the job the list is the install report; **Export CSV**
+  saves it and **Open folder** opens the destination.
+* **Pick files** is a folder tree with checkboxes: unchecked files aren't
+  installed, and in a torrent they aren't downloaded either.
+* **Routes & layout** takes one rule per line (`*.pak -> E:\Bulk`) and
+  shows live what lands where, per folder and per drive, with space checks.
+* **Limits** has a slider, a number field and a live meter for download,
+  upload, disk, CPU, RAM, threads and connections, plus the profiles. Every
+  change applies to the running job within a second, and the status line
+  says when a limit is the bottleneck.
+* Follows the system's dark or light mode. Keyboard: Enter looks up or
+  starts, Tab moves between fields, Alt plus the underlined letter presses
+  a button. No pop-ups: problems appear in the status line with what to do.
+* A link on the clipboard at start is filled in, but nothing is contacted
+  until you press Enter.
+* **Pause** keeps what's downloaded (**Resume** continues); **Cancel**
+  removes everything the job wrote. Closing the window pauses first.
+
+For scripts: `rivet.exe <source> --dest <folder> --start --exit-when-done`
+runs a job and exits with the same codes as rivet-cli (the window doesn't
+take the keyboard focus).
+
+## Usage (rivet-cli)
 
 ```bash
 rivet-cli https://example.com/big.iso --dest D:\Downloads
@@ -248,14 +287,17 @@ cargo xtask dist --full
 
 This builds the full (torrent) build into `dist\full\` (budget 6 MiB). It
 uses its own target folder, `target\full`, so the two builds don't overwrite
-each other.
+each other. The torrent engine's dependencies are optimised for size
+(opt-level "s"); Rivet's own I/O, hashing and decompression stay at full
+speed.
 
 ```bash
 cargo test --workspace
 ```
 
-This runs 176 tests (191 with `--features rivet-cli/torrent,rivet-core/torrent`
-for the full build), most against a local HTTP server that can drop
+This runs 196 tests (212 with
+`--features rivet-cli/torrent,rivet-core/torrent,rivet-gui/torrent` for the
+full build), most against a local HTTP server that can drop
 connections, stall, throttle each connection, limit concurrent connections,
 redirect, return error statuses, and swap the file mid-download. Areas covered:
 
@@ -291,6 +333,10 @@ redirect, return error statuses, and swap the file mid-download. Areas covered:
   selection without stray files, routes, zip and tar.gz extracted while
   downloading, 7z after completion, the download cap, cancel rollback,
   interrupt and resume, overwrite policies, seeding, and a CLI run
+* the GUI: the process bar renderer, the file list (sort, filter, CSV), the
+  checkbox tree and the limit sliders; and end-to-end runs of `rivet.exe`
+  (local archive, HTTP with extraction, a plain file, error exit codes, and
+  a start-up time and idle-memory probe), with window snapshots
 
 **Smart App Control:** with SAC on, Windows blocks the unsigned executables
 Cargo produces (build scripts and test binaries) with "os error 4551". Build on
