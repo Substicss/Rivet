@@ -6,6 +6,8 @@
 //!             [--verify | --repair]
 //!             [--start-menu] [--desktop] [--uninstall-entry] [--portable]
 //!             [--name N] [--shortcut-target P] [--add-to-path DIR] [--run CMD]
+//!             [--auto RULES] [--game-apps LIST] [--busy-cpu N] [--busy-disk N]
+//!             [--cpu-target N] [--schedule ENTRY]
 //!   rivet.exe --uninstall RECORD [--quiet]
 //!             [--snapshot FILE.bmp [--snapshot-when planned|running|done]]
 //!
@@ -64,6 +66,29 @@ fn parse_args() -> app::Args {
             "--uninstall-entry" => a.post.uninstall_entry = true,
             "--portable" => a.post.portable = true,
             "--run" => a.post.run = it.next(),
+            "--auto" => {
+                if let Some(v) = it.next() {
+                    let _ = a.auto.parse_reactions(&v);
+                }
+            }
+            "--game-apps" => a.auto.game_apps.extend(
+                it.next()
+                    .unwrap_or_default()
+                    .split([',', ';'])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from),
+            ),
+            "--busy-cpu" => a.auto.busy_cpu = it.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+            "--busy-disk" => a.auto.busy_disk = it.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+            "--cpu-target" => {
+                a.auto.cpu_target = it.next().and_then(|v| v.parse().ok()).unwrap_or(0).min(100)
+            }
+            "--schedule" => {
+                if let Some(e) = it.next().and_then(|v| rivet_core::auto::ScheduleEntry::parse(&v).ok()) {
+                    a.auto.schedule.push(e);
+                }
+            }
             "--verify" => a.check = rivet_core::extract::Check::Verify,
             "--repair" => a.check = rivet_core::extract::Check::Repair,
             "--then" => {

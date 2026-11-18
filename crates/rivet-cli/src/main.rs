@@ -78,6 +78,23 @@ LIMITS (sizes: 500K, 20M, 1.5G = bytes or bytes/s; all adjustable live):
         --io-low               Low I/O priority for every file written
     While running, type a command and Enter to change limits live:
         down 5M | up 1M | conn 1M | disk 20M | cpu 30 | ram 32M | connections 4 | off
+
+AUTOMATIC (all off unless asked; the job resumes or speeds up again by itself):
+        --auto <RULES>         React to: game (a fullscreen app or game in front),
+                               battery, metered (connection), busy (other programs
+                               load the CPU or the disk). Each = pause | quiet |
+                               background, e.g. --auto game=pause,battery=quiet,busy
+                               (a bare name pauses; --auto off clears a preset's)
+        --game-apps <LIST>     Programs that count as games even windowed: a.exe,b.exe
+        --busy-cpu <PERCENT>   \"busy\" = other programs use this much CPU [default: 80]
+        --busy-disk <PERCENT>  ...or keep the destination disk this busy [default: 90]
+        --cpu-target <PERCENT> Adaptive: keep total system CPU under this, using what
+                               is left (e.g. 60)
+        --schedule <ENTRY>     \"[days] HH:MM-HH:MM ACTION\", ACTION = pause, a profile,
+                               and/or limits; first match wins (repeatable), e.g.
+                               \"mon-fri 09:00-17:00 download=5M\"  \"22:00-07:00 max\"
+
+OTHER:
         --window <MIB>         Streaming extraction read-ahead (RAM) [default: 16]
         --sha256 <HEX>         Verify SHA-256 while downloading
         --blake3 <HEX>         Verify BLAKE3 while downloading
@@ -161,6 +178,8 @@ struct Args {
     then: rivet_platform::power::AfterJob,
     /// Post-install steps (shortcuts, PATH, Apps & Features...).
     post: rivet_core::install::PostInstall,
+    /// Automatic rules (pause/slow down, schedules, CPU target).
+    auto: rivet_core::auto::AutoRules,
     list: bool,
     profile: rivet_core::limits::Profile,
     extract: ExtractMode,
@@ -231,6 +250,7 @@ fn parse_args() -> Result<Option<Args>, String> {
     post.path_dirs = preset.add_to_path.clone();
     post.uninstall_entry = preset.uninstall_entry.unwrap_or(false);
     post.portable = preset.portable.unwrap_or(false);
+    let mut auto = preset.auto.clone();
     ta.no_dht = preset.dht == Some(false);
     ta.seed = preset.seed.unwrap_or(false) || preset.seed_ratio.is_some();
     ta.seed_ratio = preset.seed_ratio;
@@ -353,6 +373,43 @@ fn parse_args() -> Result<Option<Args>, String> {
                     return Err("--ram must be at least 1M".into());
                 }
                 ov.push(Box::new(move |s| s.ram_bytes = v));
+            }
+            Long("auto") => {
+                let v = val(&mut p)?;
+                if v.eq_ignore_ascii_case("off") {
+                    for t in rivet_core::auto::Trigger::ALL {
+                        auto.set(t, rivet_core::auto::Reaction::Off);
+                    }
+                } else {
+                    auto.parse_reactions(&v).map_err(|e| format!("--auto: {e}"))?;
+                }
+            }
+            Long("game-apps") => auto.game_apps.extend(
+                val(&mut p)?
+                    .split([',', ';'])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+            ),
+            Long(f @ ("busy-cpu" | "busy-disk" | "cpu-target")) => {
+                let f = f.to_string();
+                let v: u32 = n(&mut p, &format!("--{f}"))?;
+                if v > 100 {
+                    return Err(format!("--{f} is a percentage, 0-100"));
+                }
+                match f.as_str() {
+                    "busy-cpu" => auto.busy_cpu = v,
+                    "busy-disk" => auto.busy_disk = v,
+                    _ => auto.cpu_target = v,
+                }
+            }
+            Long("schedule") => {
+                let v = val(&mut p)?;
+                if v.eq_ignore_ascii_case("off") {
+                    auto.schedule.clear();
+                } else {
+                    auto.schedule.push(rivet_core::auto::ScheduleEntry::parse(&v)?);
+                }
             }
             Long("cpu") => {
                 let v: u32 = n(&mut p, "--cpu")?;
@@ -487,6 +544,7 @@ fn parse_args() -> Result<Option<Args>, String> {
             add_to_path: post.path_dirs.clone(),
             uninstall_entry: Some(post.uninstall_entry),
             portable: Some(post.portable),
+            auto: auto.clone(),
         };
         rivet_core::preset::save(path, &pr).map_err(|e| e.to_string())?;
         eprintln!("Preset saved to {}", path.display());
@@ -566,6 +624,7 @@ fn parse_args() -> Result<Option<Args>, String> {
         .map_err(|e| e.to_string())?;
     Ok(Some(Args {
         post,
+        auto,
         spec,
         torrent: is_torrent.then(|| ta.clone()),
         sources,
@@ -582,6 +641,10 @@ fn parse_args() -> Result<Option<Args>, String> {
 }
 
 static CONTROL: OnceLock<Arc<Control>> = OnceLock::new();
+
+/// What automatic rules changed, printed by the progress line's thread so
+/// it doesn't garble the line.
+static AUTO_NOTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 fn on_ctrl_c() {
     if let Some(c) = CONTROL.get() {
@@ -772,6 +835,25 @@ fn main() -> ExitCode {
     };
     rivet_platform::process::on_console_interrupt(on_ctrl_c);
     let control = CONTROL.get_or_init(|| Arc::new(Control::new())).clone();
+    // Automatic rules watch the system for the whole run (no thread when off).
+    let _auto = if args.dry_run {
+        None
+    } else {
+        let silent = args.silent;
+        rivet_core::auto::Governor::start(
+            args.spec.limits.clone(),
+            args.auto.clone(),
+            &abs(&args.spec.dest_dir),
+            Some(Box::new(move |r: Option<&str>| {
+                if !silent {
+                    AUTO_NOTES.lock().unwrap().push(match r {
+                        Some(r) => format!("  auto: {r}"),
+                        None => "  auto: back to your own limits".into(),
+                    });
+                }
+            })),
+        )
+    };
     let n = args.sources.len();
     let mut first_failure: Option<ExitCode> = None;
     for (i, src) in args.sources.iter().enumerate() {
@@ -790,6 +872,9 @@ fn main() -> ExitCode {
             eprintln!("[{}/{n}] {src}", i + 1);
         }
         let code = run_one(a, &control, Instant::now());
+        for note in std::mem::take(&mut *AUTO_NOTES.lock().unwrap()) {
+            eprintln!("{note}");
+        }
         if code != ExitCode::SUCCESS {
             first_failure.get_or_insert(code);
         }
@@ -1474,6 +1559,9 @@ fn progress_loop(
     let mut last = Instant::now();
     while !done.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(100));
+        for note in std::mem::take(&mut *AUTO_NOTES.lock().unwrap()) {
+            out.line(&note);
+        }
         let now = Instant::now();
         if now - last < interval {
             continue;
@@ -1482,6 +1570,13 @@ fn progress_loop(
         let snap = progress.snapshot();
         // Rates, and what is holding the job back right now.
         let u = mon.sample(limits, progress);
+        if u.paused {
+            out.progress(&format!(
+                "  {}  (resumes by itself)",
+                u.auto.as_deref().unwrap_or("paused")
+            ));
+            continue;
+        }
         let limited = u.limited_by;
         let rate = u.net_bps;
         if snap.stage == Stage::Seeding {
@@ -1537,6 +1632,9 @@ fn progress_loop(
         ));
         if !limited.is_empty() {
             line.push_str(&format!("  [limited by {}]", limited.join(", ")));
+        }
+        if let Some(a) = &u.auto {
+            line.push_str(&format!("  [auto: {a}]"));
         }
         out.progress(&line);
     }

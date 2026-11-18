@@ -7,21 +7,22 @@ with no temporary archive. It resumes after crashes and reboots and verifies
 everything as it goes. There is no browser engine and no runtime, just two
 small static executables.
 
-> **Status: milestone (h), part 2 of 4.** HTTP(S) downloads with resume,
+> **Status: milestone (h), part 3 of 4.** HTTP(S) downloads with resume,
 > parallel segments and mirrors; streaming extraction of zip, tar,
 > tar.gz/xz/zst, .gz/.xz/.zst and 7z; routing rules and a component picker;
 > resource limits and profiles; torrents and magnet links with file
 > selection (full build); the native GUI; presets, verify and repair, a job
-> queue, sleep/shut down when done, and post-install (uninstall entry,
-> shortcuts, PATH, portable mode). Auto-throttle and the admin helper follow
-> (see [DESIGN.md](DESIGN.md)).
+> queue, sleep/shut down when done, post-install (uninstall entry,
+> shortcuts, PATH, portable mode), and automatic rules (pause or slow down
+> for games, battery, metered networks or a busy PC; schedules; a system CPU
+> target). The admin helper follows (see [DESIGN.md](DESIGN.md)).
 
 ## Executables
 
 | file | what | lite build | full build |
 |---|---|---|---|
-| `rivet.exe` | the app (GUI) | about 2.0 MiB | about 5.4 MiB |
-| `rivet-cli.exe` | console / silent / scripted use | about 1.8 MiB | about 5.3 MiB |
+| `rivet.exe` | the app (GUI) | about 2.0 MiB | about 5.5 MiB |
+| `rivet-cli.exe` | console / silent / scripted use | about 1.9 MiB | about 5.3 MiB |
 
 The **lite** build does HTTP(S) and archives. The **full** build adds
 BitTorrent and magnet links (through [librqbit](https://github.com/ikatson/rqbit)).
@@ -54,7 +55,8 @@ to install and press **Start**.
 * **Limits** has a slider, a number field and a live meter for download,
   upload, disk, CPU, RAM, threads and connections, plus the profiles. Every
   change applies to the running job within a second, and the status line
-  says when a limit is the bottleneck.
+  says when a limit is the bottleneck. Below them are the automatic rules
+  (see "Automatic rules").
 * Follows the system's dark or light mode. Keyboard: Enter looks up or
   starts, Tab moves between fields, Alt plus the underlined letter presses
   a button. No pop-ups: problems appear in the status line with what to do.
@@ -140,6 +142,43 @@ rivet-cli https://example.com/game.zip --dest D:\Games\Game --start-menu --deskt
   hold a command.
 
 In the app, the same options are on the **After install** tab.
+
+## Automatic rules (optional)
+
+All off unless you turn them on. A rule never changes what gets installed:
+the job only pauses or runs slower, and resumes or speeds up again by
+itself.
+
+```bash
+rivet-cli https://example.com/game.zip --auto game=pause,battery=quiet,busy=background
+rivet-cli https://example.com/game.zip --schedule "mon-fri 09:00-17:00 download=5M" --schedule "22:00-07:00 max"
+rivet-cli https://example.com/game.zip --cpu-target 60
+```
+
+* `--auto`: what to do (`pause`, `quiet` or `background`) when
+  - `game`: a fullscreen app or game is in front (or a program listed with
+    `--game-apps a.exe,b.exe`, even windowed);
+  - `battery`: the PC runs on battery;
+  - `metered`: the connection is set as metered (or is roaming / over its
+    data limit);
+  - `busy`: other programs use 80% of the CPU (`--busy-cpu`), or keep the
+    destination disk 90% busy (`--busy-disk`).
+
+  A bare name pauses. Short flickers are ignored (a game must be in front
+  for 2 s; a busy PC must stay busy for 5 s).
+* `--schedule "[days] HH:MM-HH:MM ACTION"`: different limits by time and
+  day. ACTION is `pause`, a profile, and/or limits such as `download=5M`,
+  `upload=1M`, `disk=20M`, `cpu=30`, `connections=4`. Days: `mon-fri`,
+  `sat,sun`, `weekends`, `daily`. A range that ends before it starts runs
+  past midnight. The first matching entry wins.
+* `--cpu-target 60`: keep the whole system's CPU use under 60%, giving
+  Rivet whatever the other programs leave (never less than 2%, so it
+  slows down but doesn't stop).
+
+The progress line says what a rule is doing (`auto: paused: on battery`).
+In the app the rules are at the bottom of the **Limits** panel, and the
+status line shows "Paused: on battery (resumes by itself)". Presets save
+them. Your own limits stay as you set them; the rules work on top of them.
 
 ## Usage (rivet-cli)
 
@@ -371,7 +410,7 @@ speed.
 cargo test --workspace
 ```
 
-This runs 219 tests (236 with
+This runs 233 tests (251 with
 `--features rivet-cli/torrent,rivet-core/torrent,rivet-gui/torrent` for the
 full build), most against a local HTTP server that can drop
 connections, stall, throttle each connection, limit concurrent connections,
@@ -421,6 +460,12 @@ redirect, return error statuses, and swap the file mid-download. Areas covered:
   redirected to a test folder and registry key): install with every option,
   uninstall through the copied uninstaller, and check only changed files
   remain; `--run`; portable mode refusing outside writes
+* automatic rules, with the system readings replaced by a test file: a
+  pause longer than the stall timeout that resumes and finishes intact (HTTP,
+  torrent and the app), schedules switching between pause and limits, the
+  CPU target holding measured CPU use to what is left, debouncing, schedule
+  parsing and matching past midnight, and the real Windows readings
+  (fullscreen, battery, metered, CPU and disk counters)
 
 **Smart App Control:** with SAC on, Windows blocks the unsigned executables
 Cargo produces (build scripts and test binaries) with "os error 4551". Build on

@@ -81,6 +81,14 @@ const ID_EXPORT: u16 = 145;
 const ID_OPEN: u16 = 146;
 const ID_SLIDER0: u16 = 200; // 200..207
 const ID_NUM0: u16 = 220; // 220..227
+const ID_AUTO0: u16 = 230; // 230..234: game, battery, metered, busy
+const ID_AUTO_CPU: u16 = 236;
+const ID_AUTO_APPS: u16 = 237;
+const ID_AUTO_SCHED: u16 = 238;
+const AUTO_NAMES: [&str; 4] = ["Game", "Battery", "Metered", "PC busy"];
+const AUTO_CHOICES: [&str; 4] = ["Off", "Pause", "Quiet", "Background"];
+/// Rows of automatic rules under the limits.
+const AUTO_ROWS: i32 = 3;
 
 const TIMER_TICK: usize = 1;
 const TIMER_PLAN: usize = 2;
@@ -173,6 +181,8 @@ pub struct Args {
     pub then: rivet_platform::power::AfterJob,
     /// Sources to queue (with the options given on the command line).
     pub queue: Vec<String>,
+    /// Automatic rules from the command line.
+    pub auto: rivet_core::auto::AutoRules,
 }
 
 #[derive(Clone, Copy)]
@@ -194,6 +204,11 @@ struct Areas {
     limit_label: [RECT; LIMIT_ROWS],
     limit_unit: [RECT; LIMIT_ROWS],
     meter: [RECT; LIMIT_ROWS],
+    auto_label: [RECT; 4],
+    cpu_label: RECT,
+    cpu_unit: RECT,
+    apps_label: RECT,
+    sched_label: RECT,
     counts: RECT,
     panel_top: i32,
 }
@@ -233,6 +248,9 @@ struct Hw {
     open: Cell<HWND>,
     sliders: Cell<[HWND; LIMIT_ROWS]>,
     nums: Cell<[HWND; LIMIT_ROWS]>,
+    auto_combos: Cell<[HWND; 4]>,
+    /// CPU target, game programs, schedule.
+    auto_edits: Cell<[HWND; 3]>,
 }
 
 struct ListState {
@@ -319,6 +337,9 @@ pub struct App {
     /// Picks to restore once a queued job's file list is in.
     pending_skip: RefCell<Option<std::collections::HashSet<String>>>,
     peak_rate: Cell<[f64; 3]>,
+    /// Automatic rules, and the watcher applying them while a job runs.
+    auto: RefCell<rivet_core::auto::AutoRules>,
+    governor: RefCell<Option<rivet_core::auto::Governor>>,
 }
 
 thread_local! {
@@ -437,7 +458,7 @@ fn invalidate(h: HWND, r: Option<&RECT>) {
 fn client_height(limits: bool, details: bool, dpi: u32) -> i32 {
     let mut h = 330;
     if limits {
-        h += 34 + LIMIT_ROWS as i32 * 30;
+        h += 34 + LIMIT_ROWS as i32 * 30 + 6 + AUTO_ROWS * 30;
     }
     if details {
         h += 330;
@@ -681,6 +702,8 @@ impl App {
             open: Cell::new(std::ptr::null_mut()),
             sliders: Cell::new([std::ptr::null_mut(); LIMIT_ROWS]),
             nums: Cell::new([std::ptr::null_mut(); LIMIT_ROWS]),
+            auto_combos: Cell::new([std::ptr::null_mut(); 4]),
+            auto_edits: Cell::new([std::ptr::null_mut(); 3]),
         };
         let settings = Profile::Balanced.settings();
         let limits = Arc::new(Limits::new(&settings));
@@ -769,6 +792,8 @@ impl App {
             ]),
             pending_skip: RefCell::new(None),
             peak_rate: Cell::new([0.0; 3]),
+            auto: RefCell::new(args.auto.clone()),
+            governor: RefCell::new(None),
             args,
         }
     }
@@ -1067,9 +1092,163 @@ impl App {
         for (i, s) in self.scales().iter().enumerate() {
             send(h.sliders.get()[i], TBM_SETRANGEMAX, 0, s.max_pos() as isize);
         }
+        h.auto_combos.set(std::array::from_fn(|i| {
+            let c = child(
+                "ComboBox",
+                "",
+                tab | CBS_DROPDOWNLIST as u32 | WS_VSCROLL,
+                0,
+                main,
+                ID_AUTO0 + i as u16,
+            );
+            for t in AUTO_CHOICES {
+                let w = wide(t);
+                send(c, CB_ADDSTRING, 0, w.as_ptr() as isize);
+            }
+            c
+        }));
+        let cues = [
+            "off",
+            "Also count as games: a.exe, b.exe",
+            "Schedule, e.g.  mon-fri 09:00-17:00 download=5M; 22:00-07:00 max",
+        ];
+        h.auto_edits.set(std::array::from_fn(|i| {
+            let e = child(
+                "Edit",
+                "",
+                tab | ES_AUTOHSCROLL as u32,
+                WS_EX_CLIENTEDGE,
+                main,
+                [ID_AUTO_CPU, ID_AUTO_APPS, ID_AUTO_SCHED][i],
+            );
+            let cue = wide(cues[i]);
+            send(e, EM_SETCUEBANNER, 1, cue.as_ptr() as isize);
+            e
+        }));
         self.fonts_for_dpi();
         self.apply_theme();
         self.sync_limits_ui();
+        self.sync_auto_ui();
+    }
+
+    /// Show the automatic rules in the Limits panel's controls.
+    fn sync_auto_ui(&self) {
+        let h = &self.hw;
+        if h.auto_combos.get()[0].is_null() {
+            return;
+        }
+        use rivet_core::auto::{Reaction, Trigger};
+        let r = self.auto.borrow().clone();
+        self.suppress.set(true);
+        for (i, t) in Trigger::ALL.into_iter().enumerate() {
+            let sel = match r.reaction(t) {
+                Reaction::Off => 0,
+                Reaction::Pause => 1,
+                Reaction::Slow(Profile::Background) => 3,
+                Reaction::Slow(_) => 2,
+            };
+            send(h.auto_combos.get()[i], CB_SETCURSEL, sel, 0);
+        }
+        let e = h.auto_edits.get();
+        ui::set_text(
+            e[0],
+            &if r.cpu_target > 0 {
+                r.cpu_target.to_string()
+            } else {
+                String::new()
+            },
+        );
+        ui::set_text(e[1], &r.game_apps.join(", "));
+        ui::set_text(
+            e[2],
+            &r.schedule
+                .iter()
+                .map(|s| s.to_text())
+                .collect::<Vec<_>>()
+                .join("; "),
+        );
+        self.suppress.set(false);
+    }
+
+    /// Read the automatic rules from the Limits panel. A typo is reported
+    /// and the rules stay as they were.
+    fn commit_auto(&self) {
+        let h = &self.hw;
+        if h.auto_combos.get()[0].is_null() || self.suppress.get() {
+            return;
+        }
+        use rivet_core::auto::{Reaction, ScheduleEntry, Trigger};
+        let mut r = self.auto.borrow().clone();
+        for (i, t) in Trigger::ALL.into_iter().enumerate() {
+            r.set(
+                t,
+                match send(h.auto_combos.get()[i], CB_GETCURSEL, 0, 0) {
+                    1 => Reaction::Pause,
+                    2 => Reaction::Slow(Profile::Quiet),
+                    3 => Reaction::Slow(Profile::Background),
+                    _ => Reaction::Off,
+                },
+            );
+        }
+        let e = h.auto_edits.get();
+        let cpu = ui::get_text(e[0]);
+        let cpu = cpu.trim().trim_end_matches('%').trim();
+        let mut problem = None;
+        match cpu {
+            "" | "off" | "0" => r.cpu_target = 0,
+            v => match v.parse::<u32>() {
+                Ok(n) if (1..=100).contains(&n) => r.cpu_target = n,
+                _ => problem = Some("The CPU target is a percentage, 1-100.".to_string()),
+            },
+        }
+        r.game_apps = ui::get_text(e[1])
+            .split([',', ';'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        match ui::get_text(e[2])
+            .split([';', '\n'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ScheduleEntry::parse)
+            .collect::<Result<Vec<_>, _>>()
+        {
+            Ok(s) => r.schedule = s,
+            Err(m) => problem = Some(format!("{}{}", m[..1].to_uppercase(), &m[1..])),
+        }
+        if let Some(m) = problem {
+            *self.message.borrow_mut() = (m, Tone::Warn);
+            invalidate(h.main, None);
+            return;
+        }
+        *self.auto.borrow_mut() = r;
+        self.sync_governor();
+        invalidate(h.main, None);
+    }
+
+    /// Run the automatic rules' watcher while a job runs (and only if a
+    /// rule is on); stopping it hands the user's own limits back.
+    fn sync_governor(&self) {
+        let running = matches!(self.st.get(), St::Running | St::Stopping);
+        let rules = self.auto.borrow().clone();
+        let mut g = self.governor.borrow_mut();
+        if !running || rules.is_off() {
+            *g = None;
+            return;
+        }
+        match &*g {
+            Some(gov) => gov.set_rules(rules),
+            None => {
+                let d = ui::get_text(self.hw.dest);
+                let dest = if d.trim().is_empty() {
+                    downloads_dir()
+                } else {
+                    PathBuf::from(d.trim())
+                };
+                *g = rivet_core::auto::Governor::start(self.limits.clone(), rules, &dest, None);
+            }
+        }
     }
 
     /// Start-up milestone for the probe (cheap; only kept when probing).
@@ -1194,6 +1373,8 @@ impl App {
             .iter()
             .chain(h.tabs.get().iter())
             .chain(h.nums.get().iter())
+            .chain(h.auto_combos.get().iter())
+            .chain(h.auto_edits.get().iter())
         {
             set_font(*c, f.normal);
         }
@@ -1214,8 +1395,11 @@ impl App {
         ] {
             ui::theme(e, p.dark, "edit");
         }
-        for e in h.nums.get() {
+        for e in h.nums.get().into_iter().chain(h.auto_edits.get()) {
             ui::theme(e, p.dark, "edit");
+        }
+        for c in h.auto_combos.get() {
+            ui::theme(c, p.dark, "combo");
         }
         ui::theme(h.queue_view.get(), p.dark, "edit");
         for c in [h.profile, h.overwrite, h.when] {
@@ -1371,11 +1555,37 @@ impl App {
                 a.limit_unit[i] = rect(m + s(416), ry, s(58), row_h);
                 a.meter[i] = rect(m + s(478), ry + s(3), w - m - (m + s(478)), row_h - s(6));
             }
-            y += LIMIT_ROWS as i32 * s(30) + s(4);
+            y += LIMIT_ROWS as i32 * s(30) + s(10);
+            // Automatic rules: what to do when..., CPU target, games, schedule.
+            let cw = (w - 2 * m) / 4;
+            for (i, (label, combo)) in a
+                .auto_label
+                .iter_mut()
+                .zip(h.auto_combos.get())
+                .enumerate()
+            {
+                let cx = m + i as i32 * cw;
+                *label = rect(cx, y, s(62), row_h);
+                place(combo, rect(cx + s(64), y, cw - s(72), s(200)));
+            }
+            y += s(30);
+            let e = h.auto_edits.get();
+            a.cpu_label = rect(m, y, s(110), row_h);
+            place(e[0], rect(m + s(114), y, s(60), row_h));
+            a.cpu_unit = rect(m + s(180), y, s(120), row_h);
+            a.apps_label = rect(m + s(300), y, s(52), row_h);
+            place(e[1], rect(m + s(354), y, w - m - (m + s(354)), row_h));
+            y += s(30);
+            a.sched_label = rect(m, y, s(110), row_h);
+            place(e[2], rect(m + s(114), y, w - m - (m + s(114)), row_h));
+            y += s(30);
         }
         for i in 0..LIMIT_ROWS {
             show(h.sliders.get()[i], lim);
             show(h.nums.get()[i], lim);
+        }
+        for c in h.auto_combos.get().into_iter().chain(h.auto_edits.get()) {
+            show(c, lim);
         }
 
         let det = self.details_open.get();
@@ -1545,8 +1755,16 @@ impl App {
                 f.small,
                 0,
             );
+            for (i, n) in AUTO_NAMES.iter().enumerate() {
+                ui::text(hdc, n, &a.auto_label[i], p.text, f.normal, 0);
+            }
+            ui::text(hdc, "Keep CPU under", &a.cpu_label, p.text, f.normal, 0);
+            ui::text(hdc, "% (whole system)", &a.cpu_unit, p.dim, f.small, 0);
+            ui::text(hdc, "Games", &a.apps_label, p.text, f.normal, 0);
+            ui::text(hdc, "Schedule", &a.sched_label, p.text, f.normal, 0);
             let u = self.usage.borrow().clone();
-            let s = self.limits.settings();
+            // Meters show the caps in force (after automatic rules).
+            let s = self.limits.effective();
             let caps = Self::values(&s);
             let scales = self.scales();
             let peak = self.peak_rate.get();
@@ -1784,12 +2002,19 @@ impl App {
                 if snap.uploaded > 0 && snap.stage != Stage::Seeding {
                     b.push_str(&format!("   ·   up {}", human(snap.uploaded)));
                 }
-                let tone = if u.limited_by.is_empty() {
+                let mut tone = if u.limited_by.is_empty() {
                     Tone::Normal
                 } else {
                     b = format!("Limited by {}   ·   {b}", u.limited_by.join(", "));
                     Tone::Warn
                 };
+                if u.paused {
+                    let why = u.auto.clone().unwrap_or_else(|| "paused".into());
+                    a = format!("{}{} (resumes by itself)", why[..1].to_uppercase(), &why[1..]);
+                    tone = Tone::Warn;
+                } else if let Some(r) = &u.auto {
+                    b = format!("Auto: {r}   ·   {b}");
+                }
                 ((a, Tone::Strong), (b, tone))
             }
             St::Done => {
@@ -2494,6 +2719,8 @@ impl App {
         if let Some(it) = progress.items.clone() {
             self.reset_list(it, single);
         }
+        // Rules apply from the first byte.
+        self.sync_governor();
         self.worker.run(r, progress, c);
         self.update_controls();
         if self.args.snapshot_when == Some(When::Running) {
@@ -2755,6 +2982,7 @@ impl App {
     }
 
     fn update_controls(&self) {
+        self.sync_governor();
         let st = self.st.get();
         let h = &self.hw;
         let label = match st {
@@ -3091,6 +3319,7 @@ impl App {
             add_to_path: self.current_post().path_dirs,
             uninstall_entry: Some(self.post_on.get()[2]),
             portable: Some(self.post_on.get()[3]),
+            auto: self.auto.borrow().clone(),
         }
     }
 
@@ -3206,6 +3435,9 @@ impl App {
         for t in h.post_toggles.get() {
             invalidate(t, None);
         }
+        *self.auto.borrow_mut() = p.auto.clone();
+        self.sync_auto_ui();
+        self.sync_governor();
         self.request_plan();
     }
 
@@ -3240,6 +3472,10 @@ impl App {
         }
         if let Some(i) = h.nums.get().iter().position(|&n| n == from) {
             self.commit_num(i);
+            return true;
+        }
+        if h.auto_edits.get().contains(&from) {
+            self.commit_auto();
             return true;
         }
         if from == h.routes.get()
@@ -3849,6 +4085,8 @@ fn handle(a: &'static App, h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LR
                     }
                     a.refresh_list(true);
                 }
+                (i, CBN_SELCHANGE) if (ID_AUTO0..ID_AUTO0 + 4).contains(&i) => a.commit_auto(),
+                (ID_AUTO_CPU..=ID_AUTO_SCHED, EN_KILLFOCUS) => a.commit_auto(),
                 (i, EN_KILLFOCUS) if (ID_NUM0..ID_NUM0 + LIMIT_ROWS as u16).contains(&i) => {
                     if !a.suppress.get() {
                         a.commit_num((i - ID_NUM0) as usize);

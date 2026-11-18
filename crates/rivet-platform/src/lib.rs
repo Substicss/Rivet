@@ -8,5 +8,6 @@ pub mod net;
 pub mod power;
 pub mod process;
 pub mod shell;
+pub mod signals;
 pub mod storage;
 pub mod time;

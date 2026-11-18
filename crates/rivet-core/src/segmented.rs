@@ -808,6 +808,18 @@ pub(crate) fn run<'a>(
                 }
             }
 
+            if last_tick.elapsed() >= TICK && spec.limits.is_paused() {
+                // Paused by an automatic rule: no connection is stalled, and
+                // nothing ramps up; the clocks restart on resume.
+                let now = ctx.now_ms();
+                for slot in &ctx.slots {
+                    slot.last_read_ms.store(now, SeqCst);
+                }
+                last_tick = Instant::now();
+                last_change = Instant::now();
+                last_rx = progress.received.load(Relaxed);
+                continue;
+            }
             if last_tick.elapsed() >= TICK {
                 let dt = last_tick.elapsed().as_secs_f64();
                 last_tick = Instant::now();

@@ -189,6 +189,31 @@ fn cpu_cap_is_enforced() {
         "capped run used {capped:.1}% of the machine (cap 10%)"
     );
     assert!(free > capped, "uncapped {free:.1}% vs capped {capped:.1}%");
+
+    // Adaptive: other programs "use" 50%, the target is 60%: Rivet gets 10%.
+    let fake = src.join("signals.txt");
+    std::fs::write(&fake, "cpu=50\n").unwrap();
+    let adaptive_dir = tmpdir("cpu-adaptive");
+    let o = Command::new(EXE)
+        .args([
+            &a,
+            "--dest",
+            d(&adaptive_dir),
+            "--stats",
+            "-s",
+            "--profile",
+            "max",
+            "--cpu-target",
+            "60",
+        ])
+        .env("RIVET_AUTO_FAKE", &fake)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    let (adaptive, _) = stats(&o);
+    eprintln!("cpu use with a 60% system target and others at 50%: {adaptive:.1}%");
+    assert!(adaptive <= 11.0, "adaptive run used {adaptive:.1}% (allowed 10%)");
+    let _ = std::fs::remove_dir_all(adaptive_dir);
     let _ = std::fs::remove_dir_all(src);
     let _ = std::fs::remove_dir_all(free_dir);
     let _ = std::fs::remove_dir_all(capped_dir);
@@ -444,7 +469,6 @@ fn torrent_end_to_end_with_plan_and_stats() {
     }
 }
 
-#[cfg(feature = "torrent")]
 fn read_eq(p: &Path, c: &Content) -> bool {
     std::fs::read(p).map(|v| v == c.to_vec()).unwrap_or(false)
 }
@@ -747,4 +771,181 @@ fn run_after_install_starts_the_given_command() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// A rivet-cli run that is killed if the test fails first (a paused job
+/// would otherwise wait forever).
+struct Running(Option<std::process::Child>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some(c) = &mut self.0 {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+impl Running {
+    fn still_running(&mut self) -> bool {
+        self.0.as_mut().unwrap().try_wait().unwrap().is_none()
+    }
+
+    fn finish(mut self, within: Duration) -> Output {
+        let t0 = Instant::now();
+        while self.still_running() {
+            assert!(t0.elapsed() < within, "rivet-cli didn't finish in {within:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        self.0.take().unwrap().wait_with_output().unwrap()
+    }
+}
+
+/// Wait until the job has asked the server for the file. Automatic rules
+/// are applied before that, so from here on the job is paused (on a slow,
+/// busy machine the process may take a while to get there).
+fn wait_for_request(srv: &TestServer) {
+    let t0 = Instant::now();
+    while srv.log().is_empty() {
+        assert!(t0.elapsed() < Duration::from_secs(30), "no request arrived");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Run rivet-cli with automatic rules reading `fake` instead of the system.
+fn spawn_auto(args: &[&str], fake: &Path) -> Running {
+    Running(Some(
+        Command::new(EXE)
+            .args(args)
+            .env("RIVET_AUTO_FAKE", fake)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn rivet-cli"),
+    ))
+}
+
+#[test]
+fn auto_rule_pauses_past_the_stall_timeout_then_resumes() {
+    let content = Content::Generated {
+        len: 8_000_000,
+        seed: 9,
+    };
+    let (srv, url) = server(content.clone());
+    let dir = tmpdir("auto-pause");
+    std::fs::create_dir_all(&*dir).unwrap();
+    let fake = dir.join("signals.txt");
+    std::fs::write(&fake, "battery=1\n").unwrap();
+    let dest = dir.join("out");
+    let mut child = spawn_auto(
+        &[&url, "--dest", d(&dest), "--auto", "battery=pause,game=quiet"],
+        &fake,
+    );
+    // Longer than the 10 s stall timeout: a pause must not count as a stall.
+    // (The server may still fill the socket buffers; nothing is read.)
+    wait_for_request(&srv);
+    std::thread::sleep(Duration::from_secs(11));
+    assert!(child.still_running(), "finished while paused");
+    assert!(!dest.join("file.bin").exists());
+    std::fs::write(&fake, "battery=0\n").unwrap();
+    let o = child.finish(Duration::from_secs(30));
+    let out = text(&o);
+    assert!(o.status.success(), "{out}");
+    assert!(out.contains("auto: paused: on battery"), "{out}");
+    assert!(out.contains("auto: back to your own limits"), "{out}");
+    assert!(!out.contains("no data for"), "a pause was taken for a stall: {out}");
+    assert!(read_eq(&dest.join("file.bin"), &content));
+}
+
+#[test]
+fn schedule_pauses_and_lets_go() {
+    let content = Content::Generated {
+        len: 2_000_000,
+        seed: 10,
+    };
+    let (srv, url) = server(content.clone());
+    let dir = tmpdir("auto-schedule");
+    std::fs::create_dir_all(&*dir).unwrap();
+    let fake = dir.join("signals.txt");
+    std::fs::write(&fake, "now=mon 09:30\n").unwrap();
+    let dest = dir.join("out");
+    let mut child = spawn_auto(
+        &[
+            &url,
+            "--dest",
+            d(&dest),
+            "--schedule",
+            "mon 09:00-10:00 pause",
+            "--schedule",
+            "daily 10:00-11:00 download=50M",
+        ],
+        &fake,
+    );
+    wait_for_request(&srv);
+    std::thread::sleep(Duration::from_millis(1000));
+    assert!(child.still_running(), "finished while paused");
+    std::fs::write(&fake, "now=mon 10:30\n").unwrap();
+    let o = child.finish(Duration::from_secs(30));
+    let out = text(&o);
+    assert!(o.status.success(), "{out}");
+    assert!(out.contains("auto: paused by the schedule (mon 09:00-10:00)"), "{out}");
+    assert!(out.contains("auto: schedule 10:00-11:00"), "{out}");
+    assert!(read_eq(&dest.join("file.bin"), &content));
+}
+
+#[test]
+fn bad_auto_rules_are_usage_errors() {
+    for args in [
+        &["x", "--auto", "lunch"][..],
+        &["x", "--auto", "game=max"],
+        &["x", "--schedule", "09:00-17:00"],
+        &["x", "--cpu-target", "150"],
+    ] {
+        let o = cli(args);
+        assert_eq!(o.status.code(), Some(2), "{args:?}: {}", text(&o));
+    }
+}
+
+#[cfg(feature = "torrent")]
+#[test]
+fn an_automatic_rule_pauses_a_torrent() {
+    let dir = tmpdir("torrent-auto");
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let content = Content::Generated {
+        len: 6_000_000,
+        seed: 12,
+    };
+    std::fs::write(src.join("payload.bin"), content.to_vec()).unwrap();
+    let s = seeder(&src.join("payload.bin"));
+    let tf = dir.join("payload.torrent");
+    std::fs::write(&tf, &s.torrent).unwrap();
+    let fake = dir.join("signals.txt");
+    std::fs::write(&fake, "metered=1\n").unwrap();
+    let dest = dir.join("dest");
+    let peer = s.addr.to_string();
+    let mut child = spawn_auto(
+        &[
+            d(&tf),
+            "--dest",
+            d(&dest),
+            "--no-dht",
+            "--no-trackers",
+            "--peer",
+            &peer,
+            "--auto",
+            "metered=pause",
+        ],
+        &fake,
+    );
+    // A local peer would deliver 6 MB in well under a second.
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(child.still_running(), "finished while paused");
+    assert!(!read_eq(&dest.join("payload.bin"), &content));
+    std::fs::write(&fake, "metered=0\n").unwrap();
+    let o = child.finish(Duration::from_secs(60));
+    let out = text(&o);
+    assert!(o.status.success(), "{out}");
+    assert!(out.contains("auto: paused: metered connection"), "{out}");
+    assert!(read_eq(&dest.join("payload.bin"), &content));
 }

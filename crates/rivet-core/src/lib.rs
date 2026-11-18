@@ -1,6 +1,7 @@
-//! Rivet engine. No UI code: the CLI and GUI both drive it through
+﻿//! Rivet engine. No UI code: the CLI and GUI both drive it through
 //! [`download::download`] / [`download::plan`] plus the shared [`progress`] model.
 
+pub mod auto;
 pub mod control;
 pub mod download;
 pub mod error;

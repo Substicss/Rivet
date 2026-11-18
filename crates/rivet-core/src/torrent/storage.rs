@@ -213,7 +213,9 @@ impl TorrentStorage for RoutedStorage {
         if self.0.slots.get(file_id).is_some_and(|s| s.padding) {
             return Ok(());
         }
-        self.0.limits.disk.take(buf.len() as u64, &self.0.stop);
+        // Never parked by a pause: this runs on the torrent library's
+        // threads. Pausing pauses the torrent itself instead.
+        self.0.limits.disk.take_unpaused(buf.len() as u64, &self.0.stop);
         let f = self.0.open(file_id, true).map_err(|e| self.0.note(e))?;
         write_at(&f, buf, offset).map_err(|e| self.0.note(e))?;
         self.0.slots[file_id].fresh.store(false, Relaxed);

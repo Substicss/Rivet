@@ -796,6 +796,8 @@ struct Ctx<'a> {
 struct Rates {
     down: Option<u64>,
     up: Option<u64>,
+    /// Paused by an automatic rule (the torrent itself is paused).
+    paused: bool,
 }
 
 impl Ctx<'_> {
@@ -809,6 +811,20 @@ impl Ctx<'_> {
         if last.up != Some(u) {
             self.session.ratelimits.set_upload_bps(bps(u));
             last.up = Some(u);
+        }
+    }
+
+    /// Pause or resume the torrent when an automatic rule says so.
+    fn apply_pause(&self, handle: &std::sync::Arc<ManagedTorrent>, last: &mut Rates) -> Result<()> {
+        let want = self.spec.limits.is_paused();
+        if want == last.paused {
+            return Ok(());
+        }
+        last.paused = want;
+        if want {
+            wait(self.rt, async { self.session.pause(handle).await }, self.control, None, "Couldn't pause the torrent")
+        } else {
+            wait(self.rt, self.session.unpause(handle), self.control, None, "Couldn't resume the torrent")
         }
     }
 
@@ -871,7 +887,8 @@ impl Ctx<'_> {
             peer_limit: peer_limit(&spec.limits),
             // Checking: start paused, so the report reflects what was on disk
             // before anything is downloaded (repair unpauses right after).
-            paused: spec.check != crate::extract::Check::Off,
+            // Also start paused while an automatic rule pauses the job.
+            paused: spec.check != crate::extract::Check::Off || spec.limits.is_paused(),
             ..Default::default()
         };
         if spec.check != crate::extract::Check::Off && plan.archive.is_some() {
@@ -925,7 +942,10 @@ impl Ctx<'_> {
                 .collect(),
             _ => Vec::new(),
         };
-        let mut rates = Rates::default();
+        let mut rates = Rates {
+            paused: spec.check == crate::extract::Check::Off && spec.limits.is_paused(),
+            ..Default::default()
+        };
         let mut live_seen = false;
         // Verify / repair: what the start-up check found, per file.
         let mut check_report: Option<crate::extract::out::SinkStats> = None;
@@ -954,6 +974,12 @@ impl Ctx<'_> {
                     }
                 }
                 self.apply_rates(&mut rates);
+                // While checking, the torrent stays paused until the report.
+                let running = spec.check == crate::extract::Check::Off
+                    || (spec.check == crate::extract::Check::Repair && check_report.is_some());
+                if running && let Err(e) = self.apply_pause(&handle, &mut rates) {
+                    break Err(e);
+                }
                 let st = handle.stats();
                 if let Some(e) = &st.error {
                     break Err(Error::new(
@@ -1143,6 +1169,9 @@ impl Ctx<'_> {
                     break;
                 }
                 self.apply_rates(&mut rates);
+                if self.apply_pause(&handle, &mut rates).is_err() {
+                    break;
+                }
                 let st = handle.stats();
                 progress.uploaded.store(st.uploaded_bytes, Relaxed);
                 if let Some(l) = &st.live {

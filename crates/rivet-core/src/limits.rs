@@ -10,6 +10,9 @@
 //! * RAM: a byte budget for the I/O buffer pool. The pipeline adapts
 //!   (smaller read-ahead window, fewer buffers) instead of failing.
 //!
+//! * Pausing (auto-throttle, schedules) parks every taker of the network
+//!   and disk buckets until resumed; unpaused, the fast path is unchanged.
+//!
 //! Limits only slow a job down; they never change the bytes written.
 
 use crate::control::Control;
@@ -18,9 +21,14 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
+/// `Bucket::rate` while paused: takers wait until it changes.
+const PAUSED: u64 = u64::MAX;
+
 /// Token bucket in bytes per second. Rate 0 = unlimited.
 pub struct Bucket {
+    /// The rate in force: `configured`, or [`PAUSED`].
     rate: AtomicU64,
+    configured: AtomicU64,
     state: Mutex<(f64, Instant)>,
     /// Total time callers spent waiting (for "limited by ..." reporting).
     pub waited_ns: AtomicU64,
@@ -42,21 +50,41 @@ impl Bucket {
     pub fn new(rate: u64) -> Self {
         Self {
             rate: AtomicU64::new(rate),
+            configured: AtomicU64::new(rate),
             state: Mutex::new((0.0, Instant::now())),
             waited_ns: AtomicU64::new(0),
         }
     }
 
+    /// The configured rate (0 = unlimited), whether paused or not.
     pub fn rate(&self) -> u64 {
-        self.rate.load(Relaxed)
+        self.configured.load(Relaxed)
     }
 
     pub fn set_rate(&self, bps: u64) {
-        if self.rate.swap(bps, Relaxed) != bps {
-            let mut s = self.state.lock().unwrap();
-            // Start the new rate fresh: no burst, no debt from the old rate.
-            *s = (0.0, Instant::now());
+        if self.configured.swap(bps, Relaxed) != bps && !self.is_paused() {
+            self.fresh();
+            self.rate.store(bps, Relaxed);
         }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.rate.load(Relaxed) == PAUSED
+    }
+
+    /// Park every taker (or release them). Resuming starts the rate fresh.
+    pub fn set_paused(&self, on: bool) {
+        if on {
+            self.rate.store(PAUSED, Relaxed);
+        } else if self.is_paused() {
+            self.fresh();
+            self.rate.store(self.configured.load(Relaxed), Relaxed);
+        }
+    }
+
+    /// Start the rate fresh: no burst, no debt from the old rate.
+    fn fresh(&self) {
+        *self.state.lock().unwrap() = (0.0, Instant::now());
     }
 
     /// How many bytes to move per step so a capped stream stays smooth
@@ -73,28 +101,58 @@ impl Bucket {
     #[inline]
     pub fn take(&self, n: u64, control: &Control) {
         if self.rate.load(Relaxed) != 0 {
-            self.take_slow(n, control);
+            self.take_slow(n, control, true);
+        }
+    }
+
+    /// As [`Self::take`], but keeps going at the configured rate while
+    /// paused: for writes that must finish once started (a torrent library's
+    /// storage callback, which must not park its runtime's threads).
+    #[inline]
+    pub fn take_unpaused(&self, n: u64, control: &Control) {
+        if self.rate.load(Relaxed) != 0 {
+            self.take_slow(n, control, false);
         }
     }
 
     #[cold]
-    fn take_slow(&self, n: u64, control: &Control) {
+    fn take_slow(&self, n: u64, control: &Control, park: bool) {
+        let rate_now = || match self.rate.load(Relaxed) {
+            PAUSED if !park => self.configured.load(Relaxed),
+            r => r,
+        };
         let refill = |s: &mut (f64, Instant), rate: u64| {
             let now = Instant::now();
             let burst = (rate as f64 / 20.0).max(16_384.0);
             s.0 = (s.0 + now.duration_since(s.1).as_secs_f64() * rate as f64).min(burst);
             s.1 = now;
         };
+        // Paused: wait to be resumed (not counted as waiting on a cap).
+        while rate_now() == PAUSED {
+            if control.stopped().is_some() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
         {
-            let rate = self.rate.load(Relaxed);
-            let mut s = self.state.lock().unwrap();
-            refill(&mut s, rate);
-            s.0 -= n as f64; // go into debt; repaid below
+            let rate = rate_now();
+            if rate == 0 {
+                return;
+            }
+            if rate != PAUSED {
+                let mut s = self.state.lock().unwrap();
+                refill(&mut s, rate);
+                s.0 -= n as f64; // go into debt; repaid below
+            }
         }
         loop {
-            let rate = self.rate.load(Relaxed);
+            let rate = rate_now();
             if rate == 0 || control.stopped().is_some() {
                 return;
+            }
+            if rate == PAUSED {
+                std::thread::sleep(Duration::from_millis(25));
+                continue;
             }
             let wait = {
                 let mut s = self.state.lock().unwrap();
@@ -156,6 +214,80 @@ impl Default for LimitSettings {
             io_low: false,
             cores: None,
         }
+    }
+}
+
+impl LimitSettings {
+    /// Never faster than `o`: the lower of each cap (0 = none), the lower
+    /// priority, and every "quiet" switch that either has on.
+    pub fn tightened(&self, o: &LimitSettings) -> LimitSettings {
+        fn low<T: Copy + Ord + Default>(a: T, b: T) -> T {
+            match (a == T::default(), b == T::default()) {
+                (true, _) => b,
+                (_, true) => a,
+                _ => a.min(b),
+            }
+        }
+        LimitSettings {
+            download_bps: low(self.download_bps, o.download_bps),
+            per_connection_bps: low(self.per_connection_bps, o.per_connection_bps),
+            upload_bps: low(self.upload_bps, o.upload_bps),
+            disk_bps: low(self.disk_bps, o.disk_bps),
+            max_connections: low(self.max_connections, o.max_connections),
+            ram_bytes: low(self.ram_bytes, o.ram_bytes),
+            cpu_percent: low(self.cpu_percent, o.cpu_percent),
+            threads: low(self.threads, o.threads),
+            priority: if prio_to_u8(o.priority) < prio_to_u8(self.priority) {
+                o.priority
+            } else {
+                self.priority
+            },
+            background: self.background || o.background,
+            eco_qos: self.eco_qos || o.eco_qos,
+            io_low: self.io_low || o.io_low,
+            cores: self.cores.clone().or_else(|| o.cores.clone()),
+        }
+    }
+}
+
+/// What automatic rules ([`crate::auto`]) do to the user's own limits:
+/// a schedule entry replaces them, auto-throttling tightens them, the
+/// adaptive mode caps CPU, and any rule can pause the job.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Overlay {
+    /// Schedule: start from this profile instead of the user's limits...
+    pub profile: Option<Profile>,
+    /// ...then apply these.
+    pub overrides: crate::preset::LimitOverrides,
+    /// Auto-throttle: never faster than any of these.
+    pub tighten: Vec<LimitSettings>,
+    /// Adaptive mode: CPU cap, percent of the machine (0 = none).
+    pub cpu_allow: u32,
+    pub paused: bool,
+    /// What is in effect, for display ("paused: on battery").
+    pub reason: Option<String>,
+}
+
+impl Overlay {
+    pub fn apply(&self, base: &LimitSettings) -> LimitSettings {
+        let mut s = match self.profile {
+            Some(p) => LimitSettings {
+                cores: base.cores.clone(),
+                ..p.settings()
+            },
+            None => base.clone(),
+        };
+        self.overrides.apply(&mut s);
+        for t in &self.tighten {
+            s = s.tightened(t);
+        }
+        if self.cpu_allow > 0 {
+            s.cpu_percent = match s.cpu_percent {
+                0 => self.cpu_allow,
+                c => c.min(self.cpu_allow),
+            };
+        }
+        s
     }
 }
 
@@ -276,6 +408,10 @@ pub struct Limits {
     pub eco_qos: AtomicBool,
     pub io_low: AtomicBool,
     cores: Mutex<Option<Vec<usize>>>,
+    /// The user's own limits, and what automatic rules make of them.
+    base: Mutex<LimitSettings>,
+    overlay: Mutex<Overlay>,
+    paused: AtomicBool,
     /// Time connections spent paused at the streaming window (extraction is
     /// the bottleneck), for reporting.
     pub window_wait_ns: AtomicU64,
@@ -299,6 +435,9 @@ impl Limits {
             eco_qos: AtomicBool::new(false),
             io_low: AtomicBool::new(false),
             cores: Mutex::new(None),
+            base: Mutex::new(s.clone()),
+            overlay: Mutex::new(Overlay::default()),
+            paused: AtomicBool::new(false),
             window_wait_ns: AtomicU64::new(0),
             applied: Mutex::new(None),
         };
@@ -308,7 +447,46 @@ impl Limits {
 
     /// True when every limit is off (nothing to apply).
     pub fn is_unlimited(&self) -> bool {
-        self.settings() == LimitSettings::default()
+        self.effective() == LimitSettings::default() && !self.is_paused()
+    }
+
+    /// Paused by an automatic rule.
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Relaxed)
+    }
+
+    /// What automatic rules are doing right now, if anything.
+    pub fn auto_status(&self) -> Option<String> {
+        self.overlay.lock().unwrap().reason.clone()
+    }
+
+    /// Set what automatic rules do (see [`Overlay`]); applies at once.
+    /// Returns warnings for OS controls that couldn't be applied.
+    pub fn set_overlay(&self, o: Overlay) -> Vec<String> {
+        {
+            let mut cur = self.overlay.lock().unwrap();
+            if *cur == o {
+                return Vec::new();
+            }
+            *cur = o;
+        }
+        self.recompute()
+    }
+
+    fn recompute(&self) -> Vec<String> {
+        // Held throughout, so the UI and the automatic rules never interleave.
+        let base = self.base.lock().unwrap();
+        let (eff, paused) = {
+            let o = self.overlay.lock().unwrap();
+            (o.apply(&base), o.paused)
+        };
+        self.store(&eff);
+        self.paused.store(paused, Relaxed);
+        for b in [&self.download, &self.upload, &self.disk] {
+            b.set_paused(paused);
+        }
+        drop(base);
+        self.apply_os()
     }
 
     fn store(&self, s: &LimitSettings) {
@@ -327,7 +505,13 @@ impl Limits {
         *self.cores.lock().unwrap() = s.cores.clone();
     }
 
+    /// The user's own limits (what UIs show and edit).
     pub fn settings(&self) -> LimitSettings {
+        self.base.lock().unwrap().clone()
+    }
+
+    /// The limits in force: the user's, after automatic rules.
+    pub fn effective(&self) -> LimitSettings {
         LimitSettings {
             download_bps: self.download.rate(),
             per_connection_bps: self.per_connection_bps.load(Relaxed),
@@ -349,13 +533,13 @@ impl Limits {
     /// effect within about a second; OS controls immediately. Returns
     /// warnings for OS controls that couldn't be applied.
     pub fn set(&self, s: &LimitSettings) -> Vec<String> {
-        self.store(s);
-        self.apply_os()
+        *self.base.lock().unwrap() = s.clone();
+        self.recompute()
     }
 
     /// Push the process-level controls to the OS (idempotent).
     pub fn apply_os(&self) -> Vec<String> {
-        let want = self.settings();
+        let want = self.effective();
         let mut applied = self.applied.lock().unwrap();
         let prev = applied.clone().unwrap_or_default();
         let mut warn = Vec::new();
@@ -437,6 +621,10 @@ pub struct Usage {
     pub connections: u32,
     /// e.g. ["download cap", "disk cap"]; empty when nothing limits the job.
     pub limited_by: Vec<&'static str>,
+    /// Paused by an automatic rule.
+    pub paused: bool,
+    /// What automatic rules are doing ("paused: on battery"), if anything.
+    pub auto: Option<String>,
 }
 
 /// Turns counters into rates between two samples.
@@ -485,7 +673,9 @@ impl Monitor {
             (cpu.saturating_sub(self.cpu)).as_secs_f64() / dt / os::logical_cpus() as f64 * 100.0;
         let cap = l.cpu_percent.load(Relaxed) as f64;
         let mut limited_by = Vec::new();
-        if busy(0) {
+        if l.is_paused() {
+            // Nothing moves while paused; no cap is to blame.
+        } else if busy(0) {
             limited_by.push("download cap");
         }
         if busy(1) {
@@ -527,6 +717,8 @@ impl Monitor {
             ram: rivet_platform::process::memory_stats().private_bytes,
             connections: p.connections.load(Relaxed),
             limited_by,
+            paused: l.is_paused(),
+            auto: l.auto_status(),
         }
     }
 }
@@ -696,6 +888,89 @@ mod tests {
         });
         assert_eq!(l.thread_budget(), 1);
         assert_eq!(Limits::default().thread_budget(), n);
+    }
+
+    #[test]
+    fn pause_parks_takers_until_resumed() {
+        let b = Arc::new(Bucket::new(0));
+        let c = Arc::new(Control::new());
+        b.set_paused(true);
+        assert!(b.is_paused());
+        assert_eq!(b.rate(), 0);
+        let (b2, c2) = (b.clone(), c.clone());
+        let t = Instant::now();
+        let h = std::thread::spawn(move || {
+            b2.take(1 << 20, &c2);
+            t.elapsed()
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!h.is_finished());
+        // Changing the rate while paused keeps it paused.
+        b.set_rate(10 * MIB);
+        assert!(b.is_paused());
+        assert_eq!(b.rate(), 10 * MIB);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!h.is_finished());
+        b.set_rate(0);
+        b.set_paused(false);
+        let waited = h.join().unwrap();
+        assert!(waited >= Duration::from_millis(400), "{waited:?}");
+        assert!(waited < Duration::from_millis(900), "{waited:?}");
+        assert!(!b.is_paused());
+        assert_eq!(b.waited_ns.load(Relaxed), 0, "a pause isn't a cap");
+        // Unpausable takers keep going; a stop wakes parked ones.
+        b.set_paused(true);
+        let t = Instant::now();
+        b.take_unpaused(1024, &c);
+        assert!(t.elapsed() < Duration::from_millis(100));
+        c.interrupt();
+        b.take(1024, &c);
+    }
+
+    #[test]
+    fn overlay_layers_on_the_users_limits() {
+        let user = LimitSettings {
+            download_bps: 50 * MIB,
+            cpu_percent: 0,
+            ..Profile::Balanced.settings()
+        };
+        let l = Limits::new(&user);
+        let quiet = Profile::Quiet.settings();
+        l.set_overlay(Overlay {
+            tighten: vec![quiet.clone()],
+            cpu_allow: 20,
+            reason: Some("x".into()),
+            ..Default::default()
+        });
+        let e = l.effective();
+        assert_eq!(e.download_bps, quiet.download_bps); // 25M < 50M
+        assert_eq!(e.cpu_percent, 20); // 20 < quiet's 25
+        assert_eq!(e.priority, Priority::BelowNormal);
+        assert!(e.eco_qos);
+        // The user's own limits are unchanged, and editing them keeps the overlay.
+        assert_eq!(l.settings(), user);
+        l.set(&LimitSettings {
+            download_bps: 10 * MIB,
+            ..user.clone()
+        });
+        assert_eq!(l.effective().download_bps, 10 * MIB);
+        assert_eq!(l.auto_status().as_deref(), Some("x"));
+        // A schedule entry replaces, then overrides apply.
+        l.set_overlay(Overlay {
+            profile: Some(Profile::MaxSpeed),
+            overrides: crate::preset::LimitOverrides {
+                download_bps: Some(5 * MIB),
+                ..Default::default()
+            },
+            paused: true,
+            ..Default::default()
+        });
+        assert_eq!(l.effective().download_bps, 5 * MIB);
+        assert_eq!(l.effective().priority, Priority::High);
+        assert!(l.is_paused() && l.download.is_paused() && l.disk.is_paused());
+        l.set_overlay(Overlay::default());
+        assert_eq!(l.effective(), l.settings());
+        assert!(!l.is_paused() && !l.download.is_paused());
     }
 
     #[test]

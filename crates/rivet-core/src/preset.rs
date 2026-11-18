@@ -37,6 +37,8 @@ pub struct Preset {
     pub add_to_path: Vec<String>,
     pub uninstall_entry: Option<bool>,
     pub portable: Option<bool>,
+    /// Automatic rules (pause/slow down, schedules, CPU target).
+    pub auto: crate::auto::AutoRules,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -153,7 +155,7 @@ pub fn parse_overwrite(s: &str) -> Option<Overwrite> {
     })
 }
 
-fn priority_name(p: Priority) -> &'static str {
+pub fn priority_name(p: Priority) -> &'static str {
     match p {
         Priority::Idle => "idle",
         Priority::BelowNormal => "low",
@@ -450,6 +452,30 @@ pub fn parse(text: &str) -> Result<Preset, String> {
             "add_to_path" => p.add_to_path = want_list(v, key).map_err(err)?,
             "uninstall_entry" => p.uninstall_entry = Some(want_bool(v, key).map_err(err)?),
             "portable" => p.portable = Some(want_bool(v, key).map_err(err)?),
+            "auto" => {
+                let s = want_str(v, key).map_err(err)?;
+                p.auto.parse_reactions(&s).map_err(err)?;
+            }
+            "game_apps" => p.auto.game_apps = want_list(v, key).map_err(err)?,
+            "busy_cpu" | "busy_disk" | "cpu_target" => {
+                let c = want_count(v, key).map_err(err)?;
+                if c > 100 {
+                    return Err(err(format!("{key} is a percentage, 0-100")));
+                }
+                match key {
+                    "busy_cpu" => p.auto.busy_cpu = c,
+                    "busy_disk" => p.auto.busy_disk = c,
+                    _ => p.auto.cpu_target = c,
+                }
+            }
+            "schedule" => {
+                p.auto.schedule = want_list(v, key)
+                    .map_err(err)?
+                    .iter()
+                    .map(|e| crate::auto::ScheduleEntry::parse(e))
+                    .collect::<Result<_, _>>()
+                    .map_err(err)?;
+            }
             "run" => {
                 return Err(err(
                     "presets can't run commands (use --run on the command line)".into(),
@@ -589,6 +615,27 @@ pub fn to_text(p: &Preset) -> String {
     if !p.add_to_path.is_empty() {
         kv("add_to_path", list(&p.add_to_path));
     }
+    let a = &p.auto;
+    let reactions = a.reactions_text();
+    if !reactions.is_empty() {
+        kv("auto", quote(&reactions));
+    }
+    if !a.game_apps.is_empty() {
+        kv("game_apps", list(&a.game_apps));
+    }
+    for (k, v) in [
+        ("busy_cpu", a.busy_cpu),
+        ("busy_disk", a.busy_disk),
+        ("cpu_target", a.cpu_target),
+    ] {
+        if v > 0 {
+            kv(k, v.to_string());
+        }
+    }
+    if !a.schedule.is_empty() {
+        let lines: Vec<String> = a.schedule.iter().map(|e| e.to_text()).collect();
+        kv("schedule", list(&lines));
+    }
     s
 }
 
@@ -646,8 +693,21 @@ mod tests {
             add_to_path: vec!["bin".into()],
             uninstall_entry: Some(true),
             portable: Some(false),
+            auto: crate::auto::AutoRules {
+                game: crate::auto::Reaction::Pause,
+                battery: crate::auto::Reaction::Slow(Profile::Quiet),
+                game_apps: vec!["game.exe".into()],
+                busy_cpu: 70,
+                cpu_target: 60,
+                schedule: vec![
+                    crate::auto::ScheduleEntry::parse("mon-fri 09:00-17:00 download=5M").unwrap(),
+                    crate::auto::ScheduleEntry::parse("22:00-07:00 max-speed").unwrap(),
+                ],
+                ..Default::default()
+            },
         };
         let text = to_text(&p);
+        assert!(text.contains("auto = 'game=pause,battery=quiet'"), "{text}");
         let base = Profile::Quiet.settings();
         let mut changed = base.clone();
         changed.download_bps = 1 << 20;

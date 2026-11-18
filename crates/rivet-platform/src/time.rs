@@ -26,9 +26,24 @@ pub fn dos_local_to_system_time(date: u16, time: u16) -> Option<SystemTime> {
     imp::local_to_utc(year, month, day, hour, minute, second)
 }
 
+/// Local weekday (0 = Monday ... 6 = Sunday) and minute of the day.
+pub fn local_week_minute() -> (u8, u16) {
+    imp::local_week_minute()
+}
+
 #[cfg(windows)]
 mod imp {
     use super::filetime_to_system_time;
+
+    pub fn local_week_minute() -> (u8, u16) {
+        // SAFETY: plain struct out-parameter.
+        let t = unsafe {
+            let mut t: SYSTEMTIME = std::mem::zeroed();
+            windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t);
+            t
+        };
+        (((t.wDayOfWeek + 6) % 7) as u8, t.wHour * 60 + t.wMinute)
+    }
     use std::time::SystemTime;
     use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows_sys::Win32::System::Time::{SystemTimeToFileTime, TzSpecificLocalTimeToSystemTime};
@@ -61,6 +76,14 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
+    pub fn local_week_minute() -> (u8, u16) {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        // 1970-01-01 was a Thursday (UTC; no time zone data here).
+        (((secs / 86400 + 3) % 7) as u8, ((secs % 86400) / 60) as u16)
+    }
+
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     /// Fallback: treat DOS time as UTC.
     pub fn local_to_utc(y: u16, mo: u16, d: u16, h: u16, mi: u16, s: u16) -> Option<SystemTime> {

@@ -420,3 +420,69 @@ fn post_install_from_the_app_then_uninstall() {
     assert!(!reg(&["query", &format!(r"{key}\Uninstall"), "/s"]).contains("Demo App"));
     let _ = reg(&["delete", key, "/f"]);
 }
+
+/// Kills the app if the test fails first (a paused job would wait forever).
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn an_automatic_rule_pauses_the_app_until_it_lets_go() {
+    let dir = tmpdir("auto");
+    let body = data(3 << 20, 11);
+    let mut cfg = Config::default();
+    cfg.resources.insert(
+        "/big.bin".into(),
+        Resource::new(Content::Bytes(body.clone().into())),
+    );
+    let srv = TestServer::start(cfg).unwrap();
+    // Automatic rules read this file instead of the system.
+    let fake = dir.join("signals.txt");
+    std::fs::write(&fake, "battery=1\n").unwrap();
+    let out = dir.join("out");
+    let shot = dir.join("paused.bmp");
+    let c = Command::new(EXE)
+        .args([
+            &srv.url("/big.bin"),
+            "--dest",
+            d(&out),
+            "--start",
+            "--exit-when-done",
+            "--auto",
+            "battery=pause",
+            "--snapshot",
+            d(&shot),
+            "--snapshot-when",
+            "running",
+        ])
+        .env("RIVET_AUTO_FAKE", &fake)
+        .spawn()
+        .expect("start rivet.exe");
+    let mut c = KillOnDrop(c);
+    // Rules apply before the first request; wait for it (slow machines).
+    let t0 = Instant::now();
+    while srv.log().is_empty() {
+        assert!(t0.elapsed() < Duration::from_secs(30), "no request arrived");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(2000));
+    assert!(c.0.try_wait().unwrap().is_none(), "finished while paused");
+    assert!(!out.join("big.bin").exists());
+    bmp_ok(&shot);
+    std::fs::write(&fake, "battery=0\n").unwrap();
+    let t0 = Instant::now();
+    let code = loop {
+        if let Some(s) = c.0.try_wait().unwrap() {
+            break s.code().unwrap_or(-1);
+        }
+        assert!(t0.elapsed() < Duration::from_secs(30), "didn't resume");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(code, 0);
+    assert_eq!(std::fs::read(out.join("big.bin")).unwrap(), body);
+}

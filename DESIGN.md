@@ -585,8 +585,8 @@ Known limits and trade-offs:
 * Live changes from the CLI are typed console commands; the GUI ((g)) gets
   sliders.
 * Auto-throttling (fullscreen, battery, metered network, busy system),
-  schedules and the adaptive "stay under X% system CPU" mode are milestone
-  (h), as the spec orders them.
+  schedules and the adaptive "stay under X% system CPU" mode came in (h),
+  part 3.
 * "Max concurrent writers / I/O queue depth" maps to the thread budget for
   output writers. The unbuffered (`NO_BUFFERING`) big-file writer, which
   avoids pushing other programs' data out of the OS cache, isn't built yet;
@@ -890,6 +890,70 @@ destination, as before.
 * **Found along the way**: commands for `cmd.exe` must be passed verbatim
   (`raw_arg`): Rust's quoting for normal programs garbled them, which first
   left the temp uninstaller behind.
+
+## 5h, part 3: automatic rules (built)
+
+All opt-in; with every rule off there is no watcher thread and no cost.
+
+* **Pause** (`rivet-core/src/limits.rs`): a bucket's rate is set to a
+  sentinel that parks every taker in 25 ms sleeps until resumed or stopped.
+  The unpaused fast path is unchanged (one load and a branch). Parked time
+  isn't counted as waiting on a cap. Pausing parks the download, upload and
+  disk buckets, which stops HTTP reads, extraction writes and so the
+  decoders behind them.
+  - The segmented engine's stall watchdog skips paused ticks and restarts
+    its clocks on resume, so a long pause never counts as a stall or a
+    failed attempt. A server that drops an idle connection during a long
+    pause is handled by the normal resume-with-Range retry.
+  - Torrents are paused through librqbit (added paused when a rule is
+    already active). Torrent storage writes use `take_unpaused`, since they
+    run on the library's threads and must not park them.
+* **Your limits vs. the rules**: `Limits` keeps the user's own settings
+  (`settings()`, what the UI shows and edits) and an `Overlay` from the
+  rules; `effective()` is what's in force. A schedule entry replaces the
+  user's limits with a profile and/or overrides; auto-throttle tightens them
+  (never faster: the lower cap, the lower priority, quiet switches OR-ed);
+  the CPU target caps CPU. UI and rule changes are serialised, so neither
+  overwrites the other.
+* **Readings** (`rivet-platform/src/signals.rs`, all local queries):
+  - foreground: `SHQueryUserNotificationState` (exclusive fullscreen,
+    presentation mode) plus "the foreground window covers its monitor"
+    (borderless games), ignoring the desktop and taskbar and Rivet itself;
+    the program name via `QueryFullProcessImageNameW`;
+  - battery: `GetSystemPowerStatus`;
+  - metered: `INetworkCostManager::GetCost` (COM, raw vtable), every 5 s;
+    metered = fixed or variable cost, roaming, or over the data limit;
+  - CPU: `GetSystemTimes` minus Rivet's own CPU time = other programs' use;
+  - disk: `IOCTL_DISK_PERFORMANCE` on the destination volume (no admin
+    rights) for active time. It only counts as "busy" when other programs
+    move at least half the bytes (Rivet's own I/O from
+    `GetProcessIoCounters`, which errs on the side of "ours"), so Rivet
+    never pauses because of its own writes.
+  Only what an enabled rule needs is read (no COM or disk handle otherwise).
+* **Deciding** (`rivet-core/src/auto.rs`): once a second. Debounced so a
+  flicker doesn't toggle the job: a game must be in front 2 s (gone 5 s to
+  resume), busy must last 5 s (10 s to clear), battery and metered react at
+  once (3 s to clear). The CPU target smooths other programs' use and moves
+  the cap in steps of at least 3 points, never below 2%. The first reading
+  is applied before the job starts.
+* **Schedules**: `[days] HH:MM-HH:MM ACTION`, first match wins; a range that
+  ends before it starts covers the evening on the listed days and the
+  morning after.
+* **CLI and app**: `--auto`, `--game-apps`, `--busy-cpu`, `--busy-disk`,
+  `--cpu-target`, `--schedule`; three rows at the bottom of the Limits
+  panel. Both show what a rule is doing; presets save the rules.
+* **Testing**: `RIVET_AUTO_FAKE=<file>` replaces the readings (and the clock)
+  with lines like `battery=1`, `cpu=50`, `now=mon 09:30`, and turns off the
+  debounce delays. End-to-end tests pause HTTP past the stall timeout, a
+  torrent, and the app, then resume and check the files; the CPU-target test
+  measures Rivet's CPU use against what the target leaves.
+
+Known limits:
+* "Game" means fullscreen or listed: a windowed game that isn't listed
+  isn't detected (Windows has no public "is a game" signal).
+* While paused, the server may still fill the socket buffers (a few MB);
+  nothing is read or written until resume.
+* The busy-disk rule watches the destination volume only.
 
 ## 6. Build environment
 * Rust stable, `x86_64-pc-windows-msvc` target, with Visual Studio 2022 Build
