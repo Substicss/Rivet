@@ -7,18 +7,21 @@ with no temporary archive. It resumes after crashes and reboots and verifies
 everything as it goes. There is no browser engine and no runtime, just two
 small static executables.
 
-> **Status: milestone (e) of 8.** HTTP(S) downloads with resume, parallel
+> **Status: milestone (f) of 8.** HTTP(S) downloads with resume, parallel
 > segments and mirrors; streaming extraction of zip, tar, tar.gz/xz/zst,
 > .gz/.xz/.zst and 7z; routing rules and a component picker; resource
-> limits and profiles. Torrents and the GUI follow in later milestones (see
-> [DESIGN.md](DESIGN.md)).
+> limits and profiles; torrents and magnet links with file selection (full
+> build). The GUI follows in a later milestone (see [DESIGN.md](DESIGN.md)).
 
 ## Executables
 
-| file | what | size (lite, release) |
-|---|---|---|
-| `rivet-cli.exe` | console / silent / scripted use | about 1.6 MiB |
-| `rivet.exe` | GUI (placeholder until milestone (g)) | about 0.2 MiB |
+| file | what | lite build | full build |
+|---|---|---|---|
+| `rivet-cli.exe` | console / silent / scripted use | about 1.6 MiB | about 6.0 MiB |
+| `rivet.exe` | GUI (placeholder until milestone (g)) | about 0.2 MiB | about 0.2 MiB |
+
+The **lite** build does HTTP(S) and archives. The **full** build adds
+BitTorrent and magnet links (through [librqbit](https://github.com/ikatson/rqbit)).
 
 Both are statically linked against the C runtime and depend only on Windows
 system DLLs (kernel32, ws2_32, secur32, crypt32, psapi).
@@ -59,6 +62,16 @@ rivet-cli https://example.com/game.tar.zst --dest D:\Games\Game --profile backgr
 
 ```bash
 rivet-cli https://example.com/big.iso --dest D:\Downloads --dry-run
+```
+
+Full build only:
+
+```bash
+rivet-cli "magnet:?xt=urn:btih:..." --dest D:\Downloads
+```
+
+```bash
+rivet-cli D:\game.torrent --dest D:\Games --include "*.exe;*.dll;data/**" --route "*.pak -> E:\Bulk" --dry-run
 ```
 
 * **Extract while downloading.** Links ending in .zip, .tar, .tar.gz/.tgz,
@@ -135,6 +148,36 @@ rivet-cli https://example.com/big.iso --dest D:\Downloads --dry-run
     the job back (`[limited by download cap]`, `disk cap`, `CPU cap` or
     `extraction speed`). Limits only slow a job down; they never change what
     is written.
+* **Torrents and magnet links** (full build). A magnet link, a `.torrent`
+  file or URL, or a bare info hash works in place of a link.
+  - The plan, printed before anything is downloaded (and the whole output
+    of `--dry-run`): the torrent's files, where each one goes, how much
+    lands on each drive, which DHT bootstrap hosts and trackers will be
+    contacted, and whether incoming connections are accepted.
+  - `--include` / `--exclude` / `--route` / `--link` work on the torrent's
+    files, and only the picked files are downloaded. Pieces shared with a
+    file you didn't pick are kept in `.rivet` and deleted at the end, so no
+    stray partial files appear. A multi-file torrent goes into
+    `dest\<torrent name>`.
+  - Files are written straight to their destination as `.rivet-part` and
+    renamed when complete. Ctrl+C keeps them; the next run re-checks them
+    and fetches only what's missing.
+  - A torrent that is one archive (zip, tar.*, .gz/.xz/.zst) is extracted
+    while it downloads, and the archive isn't kept unless `--keep-archive`.
+    The picker and routes then apply to what's inside it. 7z is extracted
+    once complete.
+  - Network footprint: `--no-dht`, `--no-trackers` and `--peer HOST:PORT`
+    choose where peers come from. Nothing is saved between runs (no DHT
+    table, no session). Local peer discovery and UPnP are off. Rivet doesn't
+    listen for incoming connections unless `--listen-port` is given. With
+    the DHT on, Windows may ask once about the firewall.
+  - `--limit-up` caps uploads (live: `up 1M`). `--seed` keeps uploading
+    after the download until Ctrl+C; `--seed-ratio 1.5` or `--seed-time 30`
+    (minutes) stops it earlier.
+  - Torrent HTTPS (trackers, `.torrent` links) also uses Windows' TLS, so
+    certificates are checked by Windows here too.
+  - Not supported yet: web seeds (BEP 19). A torrent whose only source is
+    an HTTP web seed won't download.
 * **Resuming an extraction.** Ctrl+C keeps the files finished so far. The
   next run skips them, as long as the archive on the server is unchanged
   (same size and ETag). The archive itself is downloaded again unless
@@ -200,10 +243,19 @@ This builds `dist\lite\rivet.exe` and `dist\lite\rivet-cli.exe`, prints their
 sizes, and fails if either is over 3 MiB.
 
 ```bash
+cargo xtask dist --full
+```
+
+This builds the full (torrent) build into `dist\full\` (budget 6 MiB). It
+uses its own target folder, `target\full`, so the two builds don't overwrite
+each other.
+
+```bash
 cargo test --workspace
 ```
 
-This runs 174 tests, most against a local HTTP server that can drop
+This runs 176 tests (191 with `--features rivet-cli/torrent,rivet-core/torrent`
+for the full build), most against a local HTTP server that can drop
 connections, stall, throttle each connection, limit concurrent connections,
 redirect, return error statuses, and swap the file mid-download. Areas covered:
 
@@ -234,6 +286,11 @@ redirect, return error statuses, and swap the file mid-download. Areas covered:
   and core selection
 * a CLI test that force-kills `rivet-cli.exe` mid-download and checks the
   resume
+* torrents (full build), against a seeder on 127.0.0.1 with DHT, trackers
+  and local discovery off: multi-file, magnet and `.torrent` sources,
+  selection without stray files, routes, zip and tar.gz extracted while
+  downloading, 7z after completion, the download cap, cancel rollback,
+  interrupt and resume, overwrite policies, seeding, and a CLI run
 
 **Smart App Control:** with SAC on, Windows blocks the unsigned executables
 Cargo produces (build scripts and test binaries) with "os error 4551". Build on
@@ -247,6 +304,9 @@ users' machines. A self-signed certificate isn't enough.
 ```bash
 cargo xtask package
 ```
+
+(`cargo xtask package --full` packages the full build as
+`rivet-<version>-full-windows-x64`.)
 
 This builds the release exes and produces:
 

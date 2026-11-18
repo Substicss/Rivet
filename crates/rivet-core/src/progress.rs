@@ -17,6 +17,8 @@ pub enum Stage {
     Failed = 5,
     Retrying = 6,
     Extracting = 7,
+    /// Download complete; uploading to other peers (torrents).
+    Seeding = 8,
 }
 
 impl Stage {
@@ -29,6 +31,7 @@ impl Stage {
             5 => Stage::Failed,
             6 => Stage::Retrying,
             7 => Stage::Extracting,
+            8 => Stage::Seeding,
             _ => Stage::Connecting,
         }
     }
@@ -42,6 +45,7 @@ impl Stage {
             Stage::Failed => "failed",
             Stage::Retrying => "retrying",
             Stage::Extracting => "extracting",
+            Stage::Seeding => "seeding",
         }
     }
 }
@@ -64,6 +68,8 @@ pub struct Progress {
     /// Files and bytes written by extraction.
     pub extracted_files: AtomicU64,
     pub extracted_bytes: AtomicU64,
+    /// Bytes sent to other peers (torrents).
+    pub uploaded: AtomicU64,
     stage: AtomicU8,
 }
 
@@ -80,6 +86,7 @@ impl Default for Progress {
             consumed: AtomicU64::new(0),
             extracted_files: AtomicU64::new(0),
             extracted_bytes: AtomicU64::new(0),
+            uploaded: AtomicU64::new(0),
             stage: AtomicU8::new(0),
         }
     }
@@ -97,6 +104,7 @@ pub struct Snapshot {
     pub consumed: u64,
     pub extracted_files: u64,
     pub extracted_bytes: u64,
+    pub uploaded: u64,
     pub stage: Stage,
 }
 
@@ -120,6 +128,7 @@ impl Progress {
             consumed: self.consumed.load(Relaxed),
             extracted_files: self.extracted_files.load(Relaxed),
             extracted_bytes: self.extracted_bytes.load(Relaxed),
+            uploaded: self.uploaded.load(Relaxed),
             stage: self.stage(),
         }
     }

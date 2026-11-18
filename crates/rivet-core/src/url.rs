@@ -264,9 +264,36 @@ fn remove_dot_segments(path: &str) -> String {
     s
 }
 
+/// A magnet link, a `.torrent` URL or file, or a bare info hash. Known in
+/// every build, so the lite build can say torrents need the full one.
+pub fn is_torrent_source(s: &str) -> bool {
+    let l = s.trim().to_ascii_lowercase();
+    if l.starts_with("magnet:") {
+        return true;
+    }
+    let path = l.split(['?', '#']).next().unwrap_or("");
+    if path.ends_with(".torrent") {
+        return true;
+    }
+    l.len() == 40 && l.bytes().all(|b| b.is_ascii_hexdigit()) && !std::path::Path::new(s).exists()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognises_torrent_sources() {
+        assert!(is_torrent_source("magnet:?xt=urn:btih:abc"));
+        assert!(is_torrent_source("MAGNET:?xt=urn:btih:abc"));
+        assert!(is_torrent_source("https://example.com/a/b.torrent?x=1"));
+        assert!(is_torrent_source(r"C:\Downloads\thing.torrent"));
+        assert!(is_torrent_source(
+            "0123456789abcdef0123456789abcdef01234567"
+        ));
+        assert!(!is_torrent_source("https://example.com/a.zip"));
+        assert!(!is_torrent_source("archive.tar.gz"));
+    }
 
     #[test]
     fn parses_basic() {

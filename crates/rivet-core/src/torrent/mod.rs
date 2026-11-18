@@ -1,0 +1,1070 @@
+//! BitTorrent and magnet downloads (the `full` build), on top of librqbit.
+//!
+//! The flow matches an HTTP job: fetch the metadata, show the plan (files,
+//! where each one goes, which DHT hosts are contacted), then download only
+//! the picked files, straight to their destinations. A torrent that is one
+//! archive is extracted while it downloads.
+//!
+//! Privacy and footprint: no DHT or peer state is saved, local peer discovery
+//! is off, UPnP is off, and nothing listens for incoming connections unless a
+//! listen address is given (that would also make Windows ask about the
+//! firewall).
+
+mod bridge;
+mod storage;
+
+use crate::control::{Control, StopReason};
+use crate::download::{DownloadSpec, Overwrite, PART_SUFFIX, STATE_DIR, human, stopped_error};
+use crate::error::{Error, ErrorKind, Result};
+use crate::extract::{self, ExtractOptions, ExtractReport};
+use crate::limits::Limits;
+use crate::progress::{Event, Progress, Stage};
+use crate::route::layout::{EntryInfo, VolumeUse, volumes};
+use crate::route::{Place, Router, Rule, Selection};
+use librqbit::limits::LimitsConfig;
+use librqbit::{
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListenerOptions,
+    ManagedTorrent, Session, SessionOptions, TorrentStatsState,
+};
+use std::collections::HashMap;
+use std::io::BufReader;
+use std::net::SocketAddr;
+use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use storage::{Files, RoutedFactory, Slot};
+
+const POLL: Duration = Duration::from_millis(200);
+
+/// Hosts the DHT contacts first to find other nodes (shown before a job).
+pub fn dht_bootstrap_hosts() -> &'static [&'static str] {
+    librqbit::dht::DHT_BOOTSTRAP
+}
+
+pub use crate::url::is_torrent_source;
+
+/// Keep uploading after the download completes.
+#[derive(Clone, Debug, Default)]
+pub struct Seed {
+    /// Stop once uploaded / downloaded reaches this.
+    pub ratio: Option<f64>,
+    /// Stop after this long.
+    pub time: Option<Duration>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TorrentSpec {
+    /// Magnet link, http(s) URL of a .torrent, local .torrent path, or info hash.
+    pub source: String,
+    pub dest_dir: PathBuf,
+    pub overwrite: Overwrite,
+    pub rules: Vec<Rule>,
+    pub select: Selection,
+    pub link: bool,
+    /// Extract a torrent that is a single archive.
+    pub extract: bool,
+    /// Also keep that archive.
+    pub keep_archive: bool,
+    pub extract_writers: usize,
+    pub limits: Arc<Limits>,
+    /// Find peers through the DHT (contacts the hosts in [`dht_bootstrap_hosts`]).
+    pub dht: bool,
+    /// Ask the torrent's trackers for peers.
+    pub trackers: bool,
+    /// Extra peers to connect to.
+    pub peers: Vec<SocketAddr>,
+    /// Accept incoming connections on this address.
+    pub listen: Option<SocketAddr>,
+    pub seed: Option<Seed>,
+    /// Give up on a magnet link when no peer sent the metadata by then.
+    pub metadata_timeout: Duration,
+}
+
+impl TorrentSpec {
+    pub fn new(source: impl Into<String>, dest_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            source: source.into(),
+            dest_dir: dest_dir.into(),
+            overwrite: Overwrite::Fail,
+            rules: Vec::new(),
+            select: Selection::default(),
+            link: false,
+            extract: true,
+            keep_archive: false,
+            extract_writers: 4,
+            limits: Default::default(),
+            dht: true,
+            trackers: true,
+            peers: Vec::new(),
+            listen: None,
+            seed: None,
+            metadata_timeout: Duration::from_secs(120),
+        }
+    }
+
+    /// Torrent job with the shared settings of an HTTP job spec.
+    pub fn from_download(spec: &DownloadSpec) -> Self {
+        Self {
+            overwrite: spec.overwrite,
+            rules: spec.rules.clone(),
+            select: spec.select.clone(),
+            link: spec.link,
+            extract: spec.extract,
+            keep_archive: spec.keep_archive,
+            extract_writers: spec.extract_writers,
+            limits: spec.limits.clone(),
+            ..Self::new(spec.url.clone(), spec.dest_dir.clone())
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArchiveKind {
+    /// Central directory read first (from the end), then streamed.
+    Zip,
+    /// tar, tar.gz/xz/zst, .gz/.xz/.zst: streamed front to back.
+    Stream,
+    /// Extracted once complete (its index is at the end).
+    SevenZ,
+}
+
+fn archive_kind(name: &str) -> Option<ArchiveKind> {
+    let l = name.to_ascii_lowercase();
+    if l.ends_with(".zip") {
+        Some(ArchiveKind::Zip)
+    } else if l.ends_with(".7z") {
+        Some(ArchiveKind::SevenZ)
+    } else if [".tar", ".tgz", ".txz", ".tzst", ".gz", ".xz", ".zst"]
+        .iter()
+        .any(|e| l.ends_with(e))
+    {
+        Some(ArchiveKind::Stream)
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TorrentFile {
+    /// Path inside the torrent, `/`-separated (made safe for Windows).
+    pub path: String,
+    pub len: u64,
+    /// Downloaded in this job.
+    pub selected: bool,
+    /// Where it is installed (None: not installed).
+    pub dest: Option<PathBuf>,
+    /// BEP 47 alignment padding (never stored).
+    pub padding: bool,
+    /// Not downloaded because the destination already exists (`Skip`).
+    pub exists: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct TorrentPlan {
+    pub name: String,
+    pub info_hash: String,
+    pub piece_length: u32,
+    /// Whole torrent.
+    pub total: u64,
+    /// Bytes this job downloads.
+    pub selected_bytes: u64,
+    pub files: Vec<TorrentFile>,
+    /// Where files go by default (`dest`, or `dest\<name>` for a multi-file torrent).
+    pub root: PathBuf,
+    /// Set when the torrent is one archive that gets extracted into `dest`.
+    pub archive: Option<ArchiveKind>,
+    /// Routing for the installed files (or for the archive's entries).
+    pub router: Router,
+    pub dht_hosts: Vec<String>,
+    /// Tracker hosts that will be asked for peers.
+    pub trackers: Vec<String>,
+    /// Peers the metadata lookup already found.
+    pub peers_seen: usize,
+    pub listen: Option<SocketAddr>,
+}
+
+impl TorrentPlan {
+    /// The torrent's files as entries for the layout preview (`--plan`).
+    pub fn entries(&self) -> Vec<EntryInfo> {
+        self.files
+            .iter()
+            .filter(|f| !f.padding)
+            .map(|f| EntryInfo {
+                path: f.path.clone(),
+                size: f.len,
+                dir: false,
+            })
+            .collect()
+    }
+
+    /// Space needed per drive, with free space.
+    pub fn volumes(&self) -> Vec<VolumeUse> {
+        match self.archive {
+            // The archive is stored under dest while it is extracted; its
+            // contents are checked against free space once its index is in.
+            Some(_) => volumes(
+                &Router::new(&self.root),
+                self.files
+                    .iter()
+                    .filter(|f| f.selected)
+                    .map(|f| (f.path.as_str(), f.len)),
+            ),
+            None => volumes(
+                &self.router,
+                self.files
+                    .iter()
+                    .filter(|f| f.selected)
+                    .map(|f| (f.path.as_str(), f.len)),
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TorrentOutcome {
+    pub name: String,
+    pub info_hash: String,
+    /// Bytes of the selected files.
+    pub bytes: u64,
+    /// Bytes received from peers in this session.
+    pub downloaded: u64,
+    pub uploaded: u64,
+    /// Bytes already on disk (verified) when the job started.
+    pub resumed_from: u64,
+    pub elapsed: Duration,
+    /// Files installed (not counting an extracted archive's contents).
+    pub files: usize,
+    pub peak_peers: u32,
+    pub seeded: Option<Duration>,
+    pub extracted: Option<ExtractReport>,
+    pub warnings: Vec<String>,
+}
+
+/// A torrent whose metadata is in, ready to download.
+pub struct Torrent {
+    rt: tokio::runtime::Runtime,
+    session: Arc<Session>,
+    spec: TorrentSpec,
+    pub plan: TorrentPlan,
+    torrent_bytes: Vec<u8>,
+    trackers: Vec<String>,
+    seen_peers: Vec<SocketAddr>,
+}
+
+fn bps(v: u64) -> Option<NonZeroU32> {
+    NonZeroU32::new(v.min(u32::MAX as u64) as u32)
+}
+
+/// Peers per torrent: the connection limit is sized for HTTP servers; a
+/// swarm needs more, slower connections.
+fn peer_limit(l: &Limits) -> Option<usize> {
+    match l.max_connections.load(Relaxed) {
+        0 => None,
+        n => Some(n as usize * 10),
+    }
+}
+
+fn engine_error(what: &str, e: anyhow::Error) -> Error {
+    Error::new(ErrorKind::Network, format!("{what}: {e:#}"))
+}
+
+/// Run `fut`, polling `control` so a stop request ends the wait.
+fn wait<T>(
+    rt: &tokio::runtime::Runtime,
+    fut: impl Future<Output = anyhow::Result<T>>,
+    control: &Control,
+    limit: Option<Duration>,
+    what: &str,
+) -> Result<T> {
+    rt.block_on(async {
+        tokio::pin!(fut);
+        let t0 = Instant::now();
+        loop {
+            if let Some(r) = control.stopped() {
+                return Err(stopped_error(r));
+            }
+            if let Some(l) = limit
+                && t0.elapsed() > l
+            {
+                return Err(Error::new(
+                    ErrorKind::Network,
+                    format!(
+                        "{what}: no peer sent the torrent's metadata within {} s. Check the link, try again later, or add a peer with --peer",
+                        l.as_secs()
+                    ),
+                ));
+            }
+            match tokio::time::timeout(Duration::from_millis(250), &mut fut).await {
+                Ok(Ok(v)) => return Ok(v),
+                Ok(Err(e)) => return Err(engine_error(what, e)),
+                Err(_) => {}
+            }
+        }
+    })
+}
+
+fn host_of(url: &str) -> Option<String> {
+    let rest = url.split_once("://")?.1;
+    let host = rest.split(['/', '?']).next()?;
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    (!host.is_empty()).then(|| host.to_string())
+}
+
+impl Torrent {
+    /// Start the engine and fetch the torrent's metadata (from the file, the
+    /// URL, or for a magnet link from peers).
+    pub fn open(spec: TorrentSpec, control: &Control) -> Result<Torrent> {
+        let threads = spec.limits.thread_budget();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(threads.clamp(1, 4))
+            .max_blocking_threads(threads.clamp(2, 16))
+            .thread_name("rivet-torrent")
+            .enable_all()
+            .build()
+            .map_err(|e| Error::io(ErrorKind::Network, "Couldn't start the torrent engine", e))?;
+
+        let mut so = SessionOptions {
+            dht: spec.dht.then_some(DhtSessionConfig {
+                bootstrap_addrs: None,
+                port: None,
+                persistence: None,
+            }),
+            disable_trackers: !spec.trackers,
+            fastresume: false,
+            persistence: None,
+            listen: spec.listen.map(|a| ListenerOptions {
+                listen_addr: a,
+                ipv4_only: a.is_ipv4(),
+                ..Default::default()
+            }),
+            disable_local_service_discovery: true,
+            client_name_and_version: Some(format!("Rivet {}", env!("CARGO_PKG_VERSION"))),
+            ratelimits: LimitsConfig {
+                download_bps: bps(spec.limits.download.rate()),
+                upload_bps: bps(spec.limits.upload.rate()),
+            },
+            peer_limit: peer_limit(&spec.limits),
+            runtime_worker_threads: Some(threads.clamp(2, 16)),
+            ..Default::default()
+        };
+        so.ipv4_only = spec.listen.is_some_and(|a| a.is_ipv4());
+        let state = spec.dest_dir.join(STATE_DIR);
+        let session = wait(
+            &rt,
+            Session::new_with_opts(state, so),
+            control,
+            None,
+            "Couldn't start the torrent engine",
+        )?;
+
+        let src = spec.source.trim().to_string();
+        let local = Path::new(&src);
+        let (add, magnet) =
+            if !src.contains("://") && !src.starts_with("magnet:") && local.is_file() {
+                let bytes = std::fs::read(local)
+                    .map_err(|e| Error::disk(format!("Couldn't read {}", local.display()), e))?;
+                (AddTorrent::from_bytes(bytes), None)
+            } else if src.to_ascii_lowercase().starts_with("magnet:") || !src.contains("://") {
+                (
+                    AddTorrent::from_url(src.clone()),
+                    librqbit::Magnet::parse(&src).ok(),
+                )
+            } else {
+                (AddTorrent::from_url(src.clone()), None)
+            };
+        let opts = AddTorrentOptions {
+            list_only: true,
+            initial_peers: (!spec.peers.is_empty()).then(|| spec.peers.clone()),
+            disable_trackers: !spec.trackers,
+            ..Default::default()
+        };
+        let resp = wait(
+            &rt,
+            session.add_torrent(add, Some(opts)),
+            control,
+            magnet.as_ref().map(|_| spec.metadata_timeout),
+            "Couldn't load the torrent",
+        )?;
+        let AddTorrentResponse::ListOnly(lo) = resp else {
+            return Err(Error::new(
+                ErrorKind::Network,
+                "The torrent engine didn't return the file list",
+            ));
+        };
+
+        let info_hash = lo.info_hash.as_string();
+        let torrent_bytes = lo.torrent_bytes.to_vec();
+        let mut trackers: Vec<String> = magnet.map(|m| m.trackers).unwrap_or_default();
+        if let Ok(t) = librqbit::torrent_from_bytes(&torrent_bytes) {
+            let s = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+            if let Some(a) = &t.announce {
+                trackers.push(s(a.as_ref()));
+            }
+            for tier in &t.announce_list {
+                trackers.extend(tier.iter().map(|a| s(a.as_ref())));
+            }
+        }
+        trackers.dedup();
+        let mut tracker_hosts: Vec<String> = Vec::new();
+        if spec.trackers {
+            for h in trackers.iter().filter_map(|t| host_of(t)) {
+                if !tracker_hosts.contains(&h) {
+                    tracker_hosts.push(h);
+                }
+            }
+        }
+
+        let raw_name = lo
+            .info
+            .name()
+            .map(|n| n.into_owned())
+            .unwrap_or_else(|| info_hash.clone());
+        let name = crate::names::sanitize_file_name(&raw_name);
+        let multi = lo.info.info().files.is_some();
+        let mut raw = Vec::new();
+        for fd in lo.info.iter_file_details() {
+            let padding = fd.attrs().padding;
+            let path = if multi {
+                let joined: Vec<String> = fd
+                    .filename
+                    .iter_components()
+                    .map(|c| c.into_owned())
+                    .collect();
+                let joined = joined.join("/");
+                if padding {
+                    joined
+                } else {
+                    match extract::path::safe_path(&joined) {
+                        Ok(Some(sp)) => extract::slash(&sp.rel),
+                        Ok(None) => {
+                            return Err(Error::new(
+                                ErrorKind::Usage,
+                                format!("The torrent has a file without a name (\"{joined}\")"),
+                            ));
+                        }
+                        Err(m) => {
+                            return Err(Error::new(
+                                ErrorKind::Usage,
+                                format!("The torrent has an unsafe file name: {m}"),
+                            ));
+                        }
+                    }
+                }
+            } else {
+                name.clone()
+            };
+            raw.push((path, fd.len, padding));
+        }
+
+        let real: Vec<usize> = (0..raw.len()).filter(|&i| !raw[i].2).collect();
+        let archive = if spec.extract && real.len() == 1 {
+            archive_kind(&raw[real[0]].0)
+        } else {
+            None
+        };
+        let root = if multi && archive.is_none() {
+            spec.dest_dir.join(&name)
+        } else {
+            spec.dest_dir.clone()
+        };
+        let router = Router {
+            dest: root.clone(),
+            rules: spec.rules.clone(),
+            select: spec.select.clone(),
+            link: spec.link,
+        };
+
+        let mut files = Vec::with_capacity(raw.len());
+        let mut seen: HashMap<String, String> = HashMap::new();
+        let mut existing = Vec::new();
+        for (path, len, padding) in raw {
+            let mut f = TorrentFile {
+                path,
+                len,
+                selected: false,
+                dest: None,
+                padding,
+                exists: false,
+            };
+            if !padding {
+                let place = match archive {
+                    // The archive itself is always fetched; the picker and
+                    // routes apply to what is inside it.
+                    Some(_) => Place::At {
+                        root: spec.dest_dir.clone(),
+                        rel: PathBuf::from(&f.path),
+                        rule: None,
+                    },
+                    None => router.place(&f.path),
+                };
+                if let Some(full) = place.full() {
+                    f.selected = true;
+                    let keep = archive.is_none() || spec.keep_archive;
+                    if keep {
+                        let key = full.to_string_lossy().to_lowercase();
+                        if let Some(other) = seen.insert(key, f.path.clone()) {
+                            return Err(Error::new(
+                                ErrorKind::Usage,
+                                format!(
+                                    "\"{other}\" and \"{}\" would both be installed as {}. Route one of them elsewhere",
+                                    f.path,
+                                    full.display()
+                                ),
+                            ));
+                        }
+                        if full.exists() {
+                            match spec.overwrite {
+                                Overwrite::Replace => {}
+                                Overwrite::Skip => {
+                                    f.exists = true;
+                                    f.selected = false;
+                                }
+                                Overwrite::Fail => existing.push(full.clone()),
+                            }
+                        }
+                        if !f.exists {
+                            f.dest = Some(full);
+                        }
+                    }
+                }
+            }
+            files.push(f);
+        }
+        if let Some(first) = existing.first() {
+            return Err(Error::new(
+                ErrorKind::Exists,
+                format!(
+                    "{} already exists{}. Use --overwrite to replace, or --skip-existing to keep what is there",
+                    first.display(),
+                    match existing.len() {
+                        1 => String::new(),
+                        n => format!(" (and {} more files)", n - 1),
+                    }
+                ),
+            ));
+        }
+        let selected_bytes = files.iter().filter(|f| f.selected).map(|f| f.len).sum();
+        if !files.iter().any(|f| f.selected) {
+            let why = if files.iter().any(|f| f.exists) {
+                "every selected file already exists"
+            } else {
+                "the include/exclude patterns match none of its files"
+            };
+            return Err(Error::new(
+                ErrorKind::Usage,
+                format!("Nothing to download from this torrent: {why}"),
+            ));
+        }
+        let plan = TorrentPlan {
+            name,
+            info_hash,
+            piece_length: lo.info.lengths().default_piece_length(),
+            total: lo.info.lengths().total_length(),
+            selected_bytes,
+            files,
+            root,
+            archive,
+            router,
+            dht_hosts: if spec.dht {
+                dht_bootstrap_hosts()
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            trackers: tracker_hosts,
+            peers_seen: lo.seen_peers.len(),
+            listen: spec.listen,
+        };
+        Ok(Torrent {
+            rt,
+            session,
+            seen_peers: lo.seen_peers,
+            spec,
+            plan,
+            torrent_bytes,
+            trackers,
+        })
+    }
+
+    /// Download the picked files (and extract, and seed, as asked).
+    pub fn download(
+        self,
+        progress: &Progress,
+        control: &Control,
+        events: &(dyn Fn(Event) + Sync),
+    ) -> Result<TorrentOutcome> {
+        let t0 = Instant::now();
+        let Torrent {
+            rt,
+            session,
+            spec,
+            plan,
+            torrent_bytes,
+            trackers,
+            seen_peers,
+        } = self;
+        let state_dir = spec.dest_dir.join(STATE_DIR);
+        let scratch = state_dir.join(format!(
+            "t-{}",
+            &plan.info_hash[..16.min(plan.info_hash.len())]
+        ));
+
+        for v in plan.volumes() {
+            if !v.fits() {
+                return Err(Error::new(
+                    ErrorKind::DiskFull,
+                    format!(
+                        "Not enough space on {}: this torrent puts {} there, only {} free. Free some space or route files elsewhere",
+                        v.root.display(),
+                        human(v.bytes),
+                        human(v.free.unwrap_or(0))
+                    ),
+                ));
+            }
+        }
+
+        let slots = plan
+            .files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| match &f.dest {
+                Some(d) => {
+                    let mut p = d.clone().into_os_string();
+                    p.push(PART_SUFFIX);
+                    Slot::new(PathBuf::from(p), Some(d.clone()), f.padding)
+                }
+                None if f.selected => Slot::new(scratch.join(&f.path), None, false),
+                None => Slot::new(scratch.join(format!("{i}.part")), None, f.padding),
+            })
+            .collect();
+        let stop = Arc::new(Control::new());
+        let files = Arc::new(Files {
+            slots,
+            limits: spec.limits.clone(),
+            stop: stop.clone(),
+            dirs: Mutex::new(Vec::new()),
+            error: Mutex::new(None),
+        });
+
+        let ctx = Ctx {
+            rt: &rt,
+            session: &session,
+            spec: &spec,
+            plan: &plan,
+            files: &files,
+            stop: &stop,
+            scratch: &scratch,
+            progress,
+            control,
+            events,
+        };
+        let r = ctx.run(torrent_bytes, trackers, seen_peers, t0);
+
+        // Mirror a stop that came in late, then shut the engine down so no
+        // handle stays open while cleaning up.
+        match control.stopped() {
+            Some(StopReason::Cancel) => stop.cancel(),
+            Some(StopReason::Interrupt) => stop.interrupt(),
+            None if r.is_err() => stop.interrupt(),
+            None => {}
+        }
+        rt.block_on(session.stop());
+        drop(session);
+        for s in &files.slots {
+            s.close();
+        }
+        rt.shutdown_timeout(Duration::from_secs(2));
+
+        let rollback = match &r {
+            Ok(_) => false,
+            Err(e) => {
+                control.stopped() == Some(StopReason::Cancel)
+                    || matches!(
+                        e.kind,
+                        ErrorKind::Integrity | ErrorKind::Usage | ErrorKind::Cancelled
+                    )
+            }
+        };
+        if r.is_ok() {
+            let _ = std::fs::remove_dir_all(&scratch);
+            let _ = std::fs::remove_dir(&state_dir);
+        } else if rollback {
+            for s in &files.slots {
+                if s.created.load(Relaxed) {
+                    let _ = std::fs::remove_file(s.path());
+                }
+            }
+            let _ = std::fs::remove_dir_all(&scratch);
+            for d in files.dirs.lock().unwrap().iter().rev() {
+                let _ = std::fs::remove_dir(d);
+            }
+            let _ = std::fs::remove_dir(&state_dir);
+        }
+        r
+    }
+}
+
+fn join<T>(h: std::thread::ScopedJoinHandle<'_, Result<T>>) -> Result<T> {
+    h.join()
+        .unwrap_or_else(|_| Err(Error::new(ErrorKind::Disk, "the extractor crashed")))
+}
+
+struct Ctx<'a> {
+    rt: &'a tokio::runtime::Runtime,
+    session: &'a Arc<Session>,
+    spec: &'a TorrentSpec,
+    plan: &'a TorrentPlan,
+    files: &'a Arc<Files>,
+    stop: &'a Arc<Control>,
+    scratch: &'a Path,
+    progress: &'a Progress,
+    control: &'a Control,
+    events: &'a (dyn Fn(Event) + Sync),
+}
+
+#[derive(Default)]
+struct Rates {
+    down: Option<u64>,
+    up: Option<u64>,
+}
+
+impl Ctx<'_> {
+    fn apply_rates(&self, last: &mut Rates) {
+        let d = self.spec.limits.download.rate();
+        let u = self.spec.limits.upload.rate();
+        if last.down != Some(d) {
+            self.session.ratelimits.set_download_bps(bps(d));
+            last.down = Some(d);
+        }
+        if last.up != Some(u) {
+            self.session.ratelimits.set_upload_bps(bps(u));
+            last.up = Some(u);
+        }
+    }
+
+    /// Mirror the user's stop request to the job's own control.
+    fn check_stop(&self) -> Result<()> {
+        if let Some(r) = self.control.stopped() {
+            match r {
+                StopReason::Cancel => self.stop.cancel(),
+                StopReason::Interrupt => self.stop.interrupt(),
+            }
+            return Err(stopped_error(r));
+        }
+        if let Some(e) = self.files.error.lock().unwrap().take() {
+            return Err(Error::disk("Writing the torrent's files failed", e));
+        }
+        Ok(())
+    }
+
+    fn xopts(&self) -> ExtractOptions {
+        ExtractOptions {
+            overwrite: self.spec.overwrite,
+            writers: self.spec.extract_writers,
+            log_path: Some(self.scratch.join("extract.log")),
+            tag: Some(self.plan.info_hash.clone()),
+            rules: self.spec.rules.clone(),
+            select: self.spec.select.clone(),
+            link: self.spec.link,
+            limits: self.spec.limits.clone(),
+        }
+    }
+
+    fn run(
+        &self,
+        torrent_bytes: Vec<u8>,
+        trackers: Vec<String>,
+        seen_peers: Vec<SocketAddr>,
+        t0: Instant,
+    ) -> Result<TorrentOutcome> {
+        let (spec, plan, progress) = (self.spec, self.plan, self.progress);
+        let mut peers = spec.peers.clone();
+        for p in seen_peers {
+            if !peers.contains(&p) {
+                peers.push(p);
+            }
+        }
+        let only: Vec<usize> = (0..plan.files.len())
+            .filter(|&i| plan.files[i].selected)
+            .collect();
+        let opts = AddTorrentOptions {
+            only_files: Some(only),
+            overwrite: true,
+            output_folder: Some(self.scratch.to_string_lossy().into_owned()),
+            storage_factory: Some(librqbit::storage::StorageFactoryExt::boxed(RoutedFactory(
+                self.files.clone(),
+            ))),
+            initial_peers: (!peers.is_empty()).then_some(peers),
+            trackers: (!trackers.is_empty()).then_some(trackers),
+            disable_trackers: !spec.trackers,
+            peer_limit: peer_limit(&spec.limits),
+            ..Default::default()
+        };
+        progress.total.store(plan.selected_bytes, Relaxed);
+        progress.set_stage(Stage::Connecting);
+        let resp = wait(
+            self.rt,
+            self.session
+                .add_torrent(AddTorrent::from_bytes(torrent_bytes), Some(opts)),
+            self.control,
+            None,
+            "Couldn't start the torrent",
+        )?;
+        let handle = resp.into_handle().ok_or_else(|| {
+            Error::new(
+                ErrorKind::Network,
+                "The torrent engine didn't start the torrent",
+            )
+        })?;
+
+        let archive_id = plan
+            .archive
+            .and_then(|_| plan.files.iter().position(|f| f.selected));
+        let streaming = matches!(plan.archive, Some(ArchiveKind::Zip | ArchiveKind::Stream));
+        let mut rates = Rates::default();
+        let mut live_seen = false;
+        let mut peak_peers = 0u32;
+        let mut resumed_from = 0u64;
+        let mut downloaded = 0u64;
+
+        let extracted = std::thread::scope(|sc| -> Result<Option<ExtractReport>> {
+            let mut ex = match (streaming, archive_id) {
+                (true, Some(id)) => {
+                    let h = handle.clone();
+                    let rt = self.rt.handle().clone();
+                    Some(sc.spawn(move || self.extract_streaming(rt, h, id)))
+                }
+                _ => None,
+            };
+            let mut report = None;
+            let res = loop {
+                if let Err(e) = self.check_stop() {
+                    break Err(e);
+                }
+                if ex.as_ref().is_some_and(|h| h.is_finished()) {
+                    match join(ex.take().unwrap()) {
+                        Ok(r) => report = Some(r),
+                        Err(e) => break Err(e),
+                    }
+                }
+                self.apply_rates(&mut rates);
+                let st = handle.stats();
+                if let Some(e) = &st.error {
+                    break Err(Error::new(
+                        ErrorKind::Network,
+                        format!("The torrent stopped: {e}"),
+                    ));
+                }
+                progress.written.store(st.progress_bytes, Relaxed);
+                progress.uploaded.store(st.uploaded_bytes, Relaxed);
+                match st.state {
+                    TorrentStatsState::Initializing { .. } => {
+                        if !streaming {
+                            progress.set_stage(Stage::Verifying);
+                        }
+                    }
+                    TorrentStatsState::Live => {
+                        if !live_seen {
+                            live_seen = true;
+                            resumed_from = st.progress_bytes;
+                            progress.resumed_from.store(resumed_from, Relaxed);
+                            if resumed_from > 0 {
+                                (self.events)(Event::Resumed { from: resumed_from });
+                            }
+                        }
+                        if !streaming {
+                            progress.set_stage(Stage::Downloading);
+                        }
+                    }
+                    TorrentStatsState::Paused | TorrentStatsState::Error => {}
+                }
+                if let Some(l) = &st.live {
+                    downloaded = l.snapshot.fetched_bytes;
+                    progress.received.store(downloaded, Relaxed);
+                    let p = l.snapshot.peer_stats.live;
+                    progress.connections.store(p, Relaxed);
+                    peak_peers = peak_peers.max(p);
+                }
+                if st.finished && ex.is_none() {
+                    break Ok(());
+                }
+                std::thread::sleep(POLL);
+            };
+            if let Some(h) = ex {
+                // Unblock the extractor: it waits for data that won't come.
+                if self.stop.stopped().is_none() {
+                    self.stop.interrupt();
+                }
+                let _ = join(h);
+            }
+            res.map(|_| report)
+        })?;
+
+        let extracted = match (plan.archive, archive_id, extracted) {
+            (Some(ArchiveKind::SevenZ), Some(id), _) => {
+                let path = self.files.slots[id].path();
+                Some(extract::extract_file(
+                    &path,
+                    &spec.dest_dir,
+                    &self.xopts(),
+                    progress,
+                    self.stop,
+                )?)
+            }
+            (_, _, x) => x,
+        };
+
+        // Commit: move every finished file into place.
+        progress.set_stage(Stage::Finalizing);
+        let mut installed = 0usize;
+        for s in &self.files.slots {
+            let Some(dest) = &s.dest else { continue };
+            let at = s.path();
+            if &at != dest {
+                std::fs::rename(&at, dest).map_err(|e| {
+                    Error::disk(format!("Couldn't move {} into place", dest.display()), e)
+                })?;
+                *s.at.lock().unwrap() = dest.clone();
+            }
+            installed += 1;
+        }
+        let mut warnings = Vec::new();
+        if plan.archive.is_none() {
+            for (link, target) in plan.router.links() {
+                if link.exists() {
+                    continue;
+                }
+                if let Err(e) = rivet_platform::fs::create_junction(&link, &target) {
+                    warnings.push(format!(
+                        "couldn't link {} to {}: {e}",
+                        link.display(),
+                        target.display()
+                    ));
+                }
+            }
+        }
+
+        let mut seeded = None;
+        if let Some(seed) = &spec.seed {
+            progress.set_stage(Stage::Seeding);
+            let s0 = Instant::now();
+            let target = seed.ratio.map(|r| (r * plan.selected_bytes as f64) as u64);
+            loop {
+                if self.control.stopped().is_some() {
+                    break;
+                }
+                if seed.time.is_some_and(|t| s0.elapsed() >= t) {
+                    break;
+                }
+                self.apply_rates(&mut rates);
+                let st = handle.stats();
+                progress.uploaded.store(st.uploaded_bytes, Relaxed);
+                if let Some(l) = &st.live {
+                    progress
+                        .connections
+                        .store(l.snapshot.peer_stats.live, Relaxed);
+                }
+                if target.is_some_and(|t| st.uploaded_bytes >= t) {
+                    break;
+                }
+                std::thread::sleep(POLL);
+            }
+            seeded = Some(s0.elapsed());
+        }
+
+        let st = handle.stats();
+        progress.set_stage(Stage::Done);
+        Ok(TorrentOutcome {
+            name: plan.name.clone(),
+            info_hash: plan.info_hash.clone(),
+            bytes: plan.selected_bytes,
+            downloaded,
+            uploaded: st.uploaded_bytes,
+            resumed_from,
+            elapsed: t0.elapsed(),
+            files: installed,
+            peak_peers,
+            seeded,
+            extracted,
+            warnings,
+        })
+    }
+
+    /// Extract the archive while it downloads (runs on its own thread).
+    fn extract_streaming(
+        &self,
+        rt: tokio::runtime::Handle,
+        torrent: Arc<ManagedTorrent>,
+        id: usize,
+    ) -> Result<ExtractReport> {
+        let f = &self.plan.files[id];
+        let stop: &Control = self.stop;
+        let io = |e: std::io::Error| match stop.stopped() {
+            Some(r) => stopped_error(r),
+            None => Error::io(ErrorKind::Network, "Reading the torrent failed", e),
+        };
+        let mut r = bridge::StreamReader::open(rt, torrent, id, f.len, stop).map_err(io)?;
+        let cd = match self.plan.archive {
+            Some(ArchiveKind::Zip) => {
+                let total = r.len();
+                let cd =
+                    extract::read_central_directory(total, &mut |off, len| r.read_at(off, len))
+                        .map_err(|m| match stop.stopped() {
+                            Some(s) => stopped_error(s),
+                            None => Error::new(
+                                ErrorKind::Integrity,
+                                format!("The archive is damaged: {m}"),
+                            ),
+                        })?;
+                std::io::Seek::seek(&mut r, std::io::SeekFrom::Start(0)).map_err(io)?;
+                Some(cd)
+            }
+            _ => None,
+        };
+        let mut src = bridge::StreamSource {
+            inner: BufReader::with_capacity(1 << 20, r),
+            progress: self.progress,
+            pos: 0,
+        };
+        extract::extract_from(
+            &mut src,
+            &f.path,
+            cd.as_deref(),
+            &self.spec.dest_dir,
+            &self.xopts(),
+            self.progress,
+            stop,
+            &|| Ok(()),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archive_kinds() {
+        assert_eq!(archive_kind("Game.ZIP"), Some(ArchiveKind::Zip));
+        assert_eq!(archive_kind("a.tar.zst"), Some(ArchiveKind::Stream));
+        assert_eq!(archive_kind("a.7z"), Some(ArchiveKind::SevenZ));
+        assert_eq!(archive_kind("movie.mkv"), None);
+    }
+
+    #[test]
+    fn tracker_hosts() {
+        assert_eq!(
+            host_of("udp://tracker.example.org:1337/announce").as_deref(),
+            Some("tracker.example.org:1337")
+        );
+        assert_eq!(
+            host_of("https://u:p@t.example/a").as_deref(),
+            Some("t.example")
+        );
+        assert_eq!(host_of("nonsense"), None);
+    }
+}

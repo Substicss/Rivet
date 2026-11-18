@@ -16,6 +16,8 @@ pub mod route;
 mod segmented;
 pub mod state;
 mod stream;
+#[cfg(feature = "torrent")]
+pub mod torrent;
 pub mod url;
 
 pub use control::Control;

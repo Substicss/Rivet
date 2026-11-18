@@ -17,6 +17,12 @@ pub fn volume_root(path: &Path) -> PathBuf {
     imp::volume_root(p).unwrap_or_else(|| p.ancestors().last().unwrap_or(p).to_path_buf())
 }
 
+/// Mark a file sparse, so writing far ahead (torrent pieces arrive in any
+/// order) doesn't make the file system zero-fill the gap first.
+pub fn set_sparse(f: &std::fs::File) -> io::Result<()> {
+    imp::set_sparse(f)
+}
+
 /// Create a directory junction at `link` pointing to the existing directory
 /// `target`. `link` must not exist. Works without admin rights on NTFS, also
 /// across local volumes (not to network shares).
@@ -37,6 +43,30 @@ mod imp {
     use windows_sys::Win32::System::IO::DeviceIoControl;
 
     const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+    const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+
+    pub fn set_sparse(f: &std::fs::File) -> io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        let mut returned = 0u32;
+        // SAFETY: valid handle owned by `f`; no input buffer = "set sparse".
+        let ok = unsafe {
+            DeviceIoControl(
+                f.as_raw_handle(),
+                FSCTL_SET_SPARSE,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
     const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
 
     fn wide(p: &Path) -> Vec<u16> {
@@ -143,6 +173,9 @@ mod imp {
     use std::path::{Path, PathBuf};
     pub fn volume_root(_p: &Path) -> Option<PathBuf> {
         None
+    }
+    pub fn set_sparse(_f: &std::fs::File) -> io::Result<()> {
+        Ok(())
     }
     pub fn create_junction(link: &Path, target: &Path) -> io::Result<()> {
         std::os::unix::fs::symlink(target, link)

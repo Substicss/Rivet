@@ -9,11 +9,19 @@ publish.workspace = true
 name = "rivet-cli"
 path = "src/main.rs"
 
+[features]
+torrent = ["rivet-core/torrent"]
+
 [dependencies]
 lexopt = "0.3.2"
 rivet-core = { path = "../rivet-core" }
 rivet-platform = { path = "../rivet-platform" }
 
 [dev-dependencies]
+# A local seeder for the torrent tests (no TLS needed on loopback).
+librqbit = { version = "9.1.0", default-features = false }
+librqbit-core = { version = "9.1.0", default-features = false, features = ["sha1-crypto-hash"] }
+librqbit-sha1-wrapper = { version = "9.1.0", default-features = false, features = ["sha1-crypto-hash"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 liblzma = { version = "0.4.9", default-features = false, features = ["static", "parallel"] }
 rivet-testserver = { path = "../rivet-testserver" }

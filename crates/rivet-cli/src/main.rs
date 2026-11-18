@@ -17,6 +17,7 @@ rivet-cli: fast, resumable downloads straight to their destination
 USAGE:
     rivet-cli [OPTIONS] <URL> [--dest <DIR>]
     rivet-cli [OPTIONS] <ARCHIVE-FILE> --dest <DIR>     (extract a local archive)
+    rivet-cli [OPTIONS] <MAGNET | .torrent> --dest <DIR> (full build only)
 
 OPTIONS:
     -u, --url <URL>            Link to download (http:// or https://)
@@ -35,6 +36,16 @@ OPTIONS:
         --link                 Junction in --dest for each \"dir/**\" route (one folder view)
     -l, --list                 Show where every file would go (implies --dry-run)
 
+TORRENTS (full build; --include/--exclude/--route pick and place the torrent's files):
+        --no-dht               Don't use the DHT (only trackers and --peer)
+        --no-trackers          Don't contact the torrent's trackers
+        --peer <HOST:PORT>     Connect to this peer too (repeatable)
+        --listen-port <PORT>   Accept incoming peers (Windows may ask about the firewall)
+        --seed                 Keep uploading after the download completes (until Ctrl+C)
+        --seed-ratio <R>       Seed until uploaded = R x downloaded (implies --seed)
+        --seed-time <MIN>      Seed for at most this many minutes (implies --seed)
+        --limit-up <RATE>      Upload cap
+
 LIMITS (sizes: 500K, 20M, 1.5G = bytes or bytes/s; all adjustable live):
     -p, --profile <NAME>       max | balanced | quiet | background   [default: balanced]
         --limit-down <RATE>    Total download cap
@@ -49,7 +60,7 @@ LIMITS (sizes: 500K, 20M, 1.5G = bytes or bytes/s; all adjustable live):
         --eco                  EcoQoS: prefer efficient cores and low clocks
         --io-low               Low I/O priority for every file written
     While running, type a command and Enter to change limits live:
-        down 5M | conn 1M | disk 20M | cpu 30 | ram 32M | connections 4 | off
+        down 5M | up 1M | conn 1M | disk 20M | cpu 30 | ram 32M | connections 4 | off
         --window <MIB>         Streaming extraction read-ahead (RAM) [default: 16]
         --sha256 <HEX>         Verify SHA-256 while downloading
         --blake3 <HEX>         Verify BLAKE3 while downloading
@@ -103,8 +114,22 @@ fn looks_like_archive(name: &str) -> bool {
     ARCHIVE_EXT.iter().any(|e| n.ends_with(e))
 }
 
+/// Torrent-only settings (parsed in every build; used by the full one).
+#[derive(Default)]
+#[cfg_attr(not(feature = "torrent"), allow(dead_code))]
+struct TorrentArgs {
+    no_dht: bool,
+    no_trackers: bool,
+    peers: Vec<std::net::SocketAddr>,
+    listen_port: Option<u16>,
+    seed: bool,
+    seed_ratio: Option<f64>,
+    seed_time: Option<Duration>,
+}
+
 struct Args {
     spec: DownloadSpec,
+    torrent: Option<TorrentArgs>,
     list: bool,
     profile: rivet_core::limits::Profile,
     extract: ExtractMode,
@@ -129,6 +154,7 @@ fn parse_args() -> Result<Option<Args>, String> {
     let mut explicit_conns: Option<u32> = None;
     let mut list = false;
     let mut expected: Option<Expected> = None;
+    let mut ta = TorrentArgs::default();
     fn val(p: &mut lexopt::Parser) -> Result<String, String> {
         p.value()
             .map_err(|e| e.to_string())?
@@ -176,6 +202,40 @@ fn parse_args() -> Result<Option<Args>, String> {
             Long("limit-down") => {
                 let v = parse_size(&val(&mut p)?)?;
                 ov.push(Box::new(move |s| s.download_bps = v));
+            }
+            Long("limit-up") => {
+                let v = parse_size(&val(&mut p)?)?;
+                ov.push(Box::new(move |s| s.upload_bps = v));
+            }
+            Long("no-dht") => ta.no_dht = true,
+            Long("no-trackers") => ta.no_trackers = true,
+            Long("peer") => {
+                use std::net::ToSocketAddrs;
+                let v = val(&mut p)?;
+                let a = v
+                    .to_socket_addrs()
+                    .map_err(|e| format!("--peer \"{v}\": {e} (expected HOST:PORT)"))?
+                    .next()
+                    .ok_or(format!("--peer \"{v}\": no address found"))?;
+                ta.peers.push(a);
+            }
+            Long("listen-port") => ta.listen_port = Some(n(&mut p, "--listen-port")?),
+            Long("seed") => ta.seed = true,
+            Long("seed-ratio") => {
+                let r: f64 = n(&mut p, "--seed-ratio")?;
+                if r.is_nan() || r <= 0.0 {
+                    return Err("--seed-ratio must be greater than 0".into());
+                }
+                ta.seed_ratio = Some(r);
+                ta.seed = true;
+            }
+            Long("seed-time") => {
+                let m: f64 = n(&mut p, "--seed-time")?;
+                if m.is_nan() || m <= 0.0 {
+                    return Err("--seed-time must be greater than 0 (minutes)".into());
+                }
+                ta.seed_time = Some(Duration::from_secs_f64(m * 60.0));
+                ta.seed = true;
             }
             Long("limit-conn") => {
                 let v = parse_size(&val(&mut p)?)?;
@@ -316,10 +376,12 @@ fn parse_args() -> Result<Option<Args>, String> {
             .unwrap_or("")
             .to_string()
     });
+    let is_torrent = rivet_core::url::is_torrent_source(&spec.url);
     spec.extract = match extract {
         ExtractMode::Yes => true,
         ExtractMode::No => false,
-        ExtractMode::Auto => looks_like_archive(&name_hint),
+        // A torrent's content is only known once its metadata is in.
+        ExtractMode::Auto => is_torrent || looks_like_archive(&name_hint),
     };
     let mut settings = profile.settings();
     for f in &ov {
@@ -334,16 +396,17 @@ fn parse_args() -> Result<Option<Args>, String> {
     }
     spec.limits = std::sync::Arc::new(rivet_core::limits::Limits::new(&settings));
     let routed = !spec.rules.is_empty() || !spec.select.is_all() || spec.link;
-    if routed && extract == ExtractMode::No {
+    if routed && extract == ExtractMode::No && !is_torrent {
         return Err(
             "--route, --include, --exclude and --link need extraction (drop --no-extract)".into(),
         );
     }
-    if routed {
+    if routed && !is_torrent {
         spec.extract = true;
     }
     Ok(Some(Args {
         spec,
+        torrent: is_torrent.then_some(ta),
         list,
         profile,
         extract,
@@ -514,6 +577,10 @@ fn main() -> ExitCode {
         lock: Mutex::new(0),
     };
 
+    if let Some(ta) = &args.torrent {
+        return torrent_job(&args, ta, &control, &out, t0);
+    }
+
     // A local archive instead of a link: extract it.
     let is_url = {
         let l = args.spec.url.to_ascii_lowercase();
@@ -555,7 +622,7 @@ fn main() -> ExitCode {
         out.line(&format!("Extracting {}", args.spec.url));
         let r = std::thread::scope(|s| {
             if !args.silent {
-                s.spawn(|| progress_loop(&progress, &done, &out, &args.spec.limits));
+                s.spawn(|| progress_loop(&progress, &done, &out, &args.spec.limits, false));
             }
             for w in args.spec.limits.apply_os() {
                 out.line(&format!("  warning: {w}"));
@@ -662,7 +729,7 @@ fn main() -> ExitCode {
 
     let result = std::thread::scope(|s| {
         if !args.silent {
-            s.spawn(|| progress_loop(&progress, &done, &out, &args.spec.limits));
+            s.spawn(|| progress_loop(&progress, &done, &out, &args.spec.limits, false));
             if std::io::stdin().is_terminal() {
                 let limits = args.spec.limits.clone();
                 // Detached: a blocking console read must not hold up exit.
@@ -746,9 +813,18 @@ fn print_layout(
         select: spec.select.clone(),
         link: spec.link,
     };
-    let l = rivet_core::route::layout::layout(&router, entries);
+    print_layout_for(&router, entries, list, "the archive")
+}
+
+fn print_layout_for(
+    router: &rivet_core::route::Router,
+    entries: &[rivet_core::extract::EntryInfo],
+    list: bool,
+    what: &str,
+) -> ExitCode {
+    let l = rivet_core::route::layout::layout(router, entries);
     println!(
-        "Layout ({} files in the archive)",
+        "Layout ({} files in {what})",
         entries.iter().filter(|e| !e.dir).count()
     );
     for t in &l.targets {
@@ -884,6 +960,9 @@ fn describe_limits(s: &rivet_core::limits::LimitSettings) -> String {
     if s.download_bps > 0 {
         v.push(format!("down {}/s", human(s.download_bps)));
     }
+    if s.upload_bps > 0 {
+        v.push(format!("up {}/s", human(s.upload_bps)));
+    }
     if s.per_connection_bps > 0 {
         v.push(format!("{}/s per connection", human(s.per_connection_bps)));
     }
@@ -929,6 +1008,7 @@ fn live_commands(limits: Arc<rivet_core::limits::Limits>) {
         let size = |a: Option<&str>| a.map(parse_size).transpose().ok().flatten();
         let ok = match (cmd.to_ascii_lowercase().as_str(), arg) {
             ("down", a) => size(a).map(|v| s.download_bps = v).is_some(),
+            ("up", a) => size(a).map(|v| s.upload_bps = v).is_some(),
             ("conn", a) => size(a).map(|v| s.per_connection_bps = v).is_some(),
             ("disk", a) => size(a).map(|v| s.disk_bps = v).is_some(),
             ("ram", a) => size(a).map(|v| s.ram_bytes = v.max(1 << 20)).is_some(),
@@ -940,6 +1020,7 @@ fn live_commands(limits: Arc<rivet_core::limits::Limits>) {
             ("threads", Some(a)) => a.parse::<u32>().map(|v| s.threads = v.max(1)).is_ok(),
             ("off", _) => {
                 s.download_bps = 0;
+                s.upload_bps = 0;
                 s.per_connection_bps = 0;
                 s.disk_bps = 0;
                 s.cpu_percent = 0;
@@ -954,7 +1035,7 @@ fn live_commands(limits: Arc<rivet_core::limits::Limits>) {
             eprintln!("  limits now:{}", describe_limits(&s));
         } else {
             eprintln!(
-                "  commands: down 5M | conn 1M | disk 20M | cpu 30 | ram 32M | connections 4 | threads 2 | off   (0 = unlimited)"
+                "  commands: down 5M | up 1M | conn 1M | disk 20M | cpu 30 | ram 32M | connections 4 | threads 2 | off   (0 = unlimited)"
             );
         }
     }
@@ -966,6 +1047,7 @@ fn progress_loop(
     done: &AtomicBool,
     out: &Out,
     limits: &rivet_core::limits::Limits,
+    peers: bool,
 ) {
     let ncpu = rivet_platform::limits::logical_cpus() as f64;
     let waits = |l: &rivet_core::limits::Limits| {
@@ -1020,6 +1102,19 @@ fn progress_loop(
             rate * 0.7 + inst * 0.3
         };
         last = (now, snap.received);
+        if snap.stage == Stage::Seeding {
+            out.progress(&format!(
+                "  seeding: {} uploaded  [{} peers]  | RAM {}",
+                human(snap.uploaded),
+                snap.connections,
+                human(rivet_platform::process::memory_stats().private_bytes)
+            ));
+            continue;
+        }
+        if snap.stage == Stage::Verifying && peers {
+            out.progress("  checking data already on disk...");
+            continue;
+        }
         if !matches!(
             snap.stage,
             Stage::Downloading | Stage::Retrying | Stage::Extracting
@@ -1031,18 +1126,22 @@ fn progress_loop(
             Some(t) if t > 0 && snap.received > 0 => {
                 let eta = (t - done_bytes.min(t)) as f64 / rate.max(1.0);
                 format!(
-                    "  {:5.1}%  {} / {}  {}/s  ETA {}  [{} conn]",
+                    "  {:5.1}%  {} / {}  {}/s  ETA {}  [{} {}]",
                     done_bytes as f64 * 100.0 / t as f64,
                     human(done_bytes),
                     human(t),
                     human(rate as u64),
                     fmt_eta(eta),
-                    snap.connections
+                    snap.connections,
+                    if peers { "peers" } else { "conn" }
                 )
             }
             Some(t) if t > 0 => format!("  {:5.1}%", snap.consumed as f64 * 100.0 / t as f64),
             _ => format!("  {}  {}/s", human(done_bytes), human(rate as u64)),
         };
+        if snap.uploaded > 0 {
+            line.push_str(&format!("  up {}", human(snap.uploaded)));
+        }
         if snap.extracted_files > 0 || snap.stage == Stage::Extracting {
             line.push_str(&format!(
                 "  | {} files, {} out",
@@ -1059,4 +1158,205 @@ fn progress_loop(
         }
         out.progress(&line);
     }
+}
+
+#[cfg(not(feature = "torrent"))]
+fn torrent_job(_: &Args, _: &TorrentArgs, _: &Control, _: &Out, _: Instant) -> ExitCode {
+    eprintln!(
+        "error: torrents and magnet links need the full build of Rivet (this is the lite build: HTTP and archives only)"
+    );
+    ExitCode::from(2)
+}
+
+#[cfg(feature = "torrent")]
+fn print_torrent_plan(p: &rivet_core::torrent::TorrentPlan, dry_run: bool) {
+    use rivet_core::torrent::ArchiveKind;
+    if dry_run {
+        println!("Plan (dry run: nothing was written)");
+    }
+    let real = p.files.iter().filter(|f| !f.padding).count();
+    let picked = p.files.iter().filter(|f| f.selected).count();
+    println!("  Torrent     {}  (info hash {})", p.name, p.info_hash);
+    println!(
+        "  Size        {} total; downloading {} ({picked} of {real} files), {} pieces",
+        human(p.total),
+        human(p.selected_bytes),
+        human(p.piece_length as u64)
+    );
+    if p.dht_hosts.is_empty() {
+        println!("  DHT         off");
+    } else {
+        println!(
+            "  DHT         on; first contacts {}",
+            p.dht_hosts.join(", ")
+        );
+    }
+    if p.trackers.is_empty() {
+        println!("  Trackers    none");
+    } else {
+        println!("  Trackers    {}", p.trackers.join(", "));
+    }
+    if p.peers_seen > 0 {
+        println!("  Peers       {} found so far", p.peers_seen);
+    }
+    match p.listen {
+        Some(a) => println!("  Incoming    accepted on {a}"),
+        None => println!("  Incoming    off (outgoing connections only)"),
+    }
+    let skipped = p.files.iter().filter(|f| f.exists).count();
+    if skipped > 0 {
+        println!("  Existing    {skipped} files already there; left alone");
+    }
+    if let Some(k) = p.archive {
+        println!(
+            "  Extract     {} into {}{}",
+            p.files
+                .iter()
+                .find(|f| f.selected)
+                .map_or("", |f| f.path.as_str()),
+            p.root.display(),
+            if k == ArchiveKind::SevenZ {
+                " once complete (7z keeps its index at the end)"
+            } else {
+                " while it downloads"
+            }
+        );
+    }
+}
+
+#[cfg(feature = "torrent")]
+fn torrent_job(
+    args: &Args,
+    ta: &TorrentArgs,
+    control: &Control,
+    out: &Out,
+    t0: Instant,
+) -> ExitCode {
+    use rivet_core::torrent::{Seed, Torrent, TorrentSpec};
+    let mut spec = TorrentSpec::from_download(&args.spec);
+    spec.dest_dir = std::path::absolute(&spec.dest_dir).unwrap_or(spec.dest_dir);
+    spec.dht = !ta.no_dht;
+    spec.trackers = !ta.no_trackers;
+    spec.peers = ta.peers.clone();
+    spec.listen = ta
+        .listen_port
+        .map(|p| std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, p)));
+    spec.seed = ta.seed.then_some(Seed {
+        ratio: ta.seed_ratio,
+        time: ta.seed_time,
+    });
+    let fail = |e: rivet_core::Error| {
+        out.end_progress();
+        eprintln!("error: {e}");
+        ExitCode::from(exit_code(e.kind))
+    };
+    if !args.silent {
+        out.line(&format!("Source: {}", args.spec.url));
+        out.line(&format!(
+            "  profile: {}{}",
+            args.profile.name(),
+            describe_limits(&args.spec.limits.settings())
+        ));
+        if spec.dht {
+            out.line(&format!(
+                "  finding peers (DHT via {}{})",
+                rivet_core::torrent::dht_bootstrap_hosts().join(", "),
+                if spec.trackers { ", and trackers" } else { "" }
+            ));
+        }
+    }
+    for w in args.spec.limits.apply_os() {
+        out.line(&format!("  warning: {w}"));
+    }
+    let torrent = match Torrent::open(spec, control) {
+        Ok(t) => t,
+        Err(e) => return fail(e),
+    };
+    let plan = &torrent.plan;
+    if args.dry_run || !args.silent {
+        print_torrent_plan(plan, args.dry_run);
+    }
+    let mut code = ExitCode::SUCCESS;
+    if plan.archive.is_none() && (args.dry_run || args.list) {
+        code = print_layout_for(&plan.router, &plan.entries(), args.list, "the torrent");
+    }
+    if args.dry_run {
+        for v in plan.volumes() {
+            if !v.fits() {
+                code = ExitCode::from(4);
+            }
+        }
+        return code;
+    }
+
+    let progress = Progress::default();
+    let done = AtomicBool::new(false);
+    let on_event = |e: Event| match e {
+        Event::Resumed { from } => {
+            out.line(&format!("  {} already on disk and verified", human(from)))
+        }
+        Event::Info(s) => out.line(&format!("  {s}")),
+        _ => {}
+    };
+    let result = std::thread::scope(|s| {
+        if !args.silent {
+            s.spawn(|| progress_loop(&progress, &done, out, &args.spec.limits, true));
+            if std::io::stdin().is_terminal() {
+                let limits = args.spec.limits.clone();
+                std::thread::spawn(move || live_commands(limits));
+            }
+        }
+        let r = torrent.download(&progress, control, &on_event);
+        done.store(true, Ordering::Relaxed);
+        r
+    });
+    out.end_progress();
+    let code = match result {
+        Ok(o) => {
+            if !args.silent {
+                let secs = o.elapsed.as_secs_f64().max(1e-6);
+                if let Some(rep) = &o.extracted {
+                    print_extract_report(rep, &args.spec.dest_dir, secs);
+                }
+                println!(
+                    "Downloaded {} ({}{}) in {:.2}s, avg {}/s, up to {} peers{}",
+                    o.name,
+                    human(o.bytes),
+                    if o.extracted.is_some() && !args.spec.keep_archive {
+                        ", archive not kept".to_string()
+                    } else {
+                        format!(", {} files", o.files)
+                    },
+                    secs,
+                    human((o.downloaded as f64 / secs) as u64),
+                    o.peak_peers,
+                    if o.resumed_from > 0 {
+                        format!("; {} was already on disk", human(o.resumed_from))
+                    } else {
+                        String::new()
+                    }
+                );
+                if let Some(t) = o.seeded {
+                    println!(
+                        "Seeded for {}; uploaded {} (ratio {:.2})",
+                        fmt_eta(t.as_secs_f64()),
+                        human(o.uploaded),
+                        o.uploaded as f64 / o.bytes.max(1) as f64
+                    );
+                } else if o.uploaded > 0 {
+                    println!(
+                        "Uploaded {} to other peers while downloading",
+                        human(o.uploaded)
+                    );
+                }
+                for w in &o.warnings {
+                    println!("  warning: {w}");
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(e),
+    };
+    print_stats(args.stats, t0);
+    code
 }

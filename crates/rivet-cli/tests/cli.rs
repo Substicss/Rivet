@@ -296,3 +296,155 @@ fn stats_reports_memory() {
     assert!(o.status.success(), "{err}");
     assert!(err.contains("peak working set"), "{err}");
 }
+
+#[cfg(not(feature = "torrent"))]
+#[test]
+fn lite_build_explains_torrents_need_the_full_build() {
+    let dir = tmpdir("lite-magnet");
+    let o = cli(&[
+        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+        "--dest",
+        d(&dir),
+    ]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(text(&o).contains("full build"), "{}", text(&o));
+    assert!(!dir.exists(), "nothing written");
+}
+
+/// A librqbit seeder on 127.0.0.1 (no DHT, trackers or local discovery).
+#[cfg(feature = "torrent")]
+struct Seeder {
+    rt: tokio::runtime::Runtime,
+    session: std::sync::Arc<librqbit::Session>,
+    addr: std::net::SocketAddr,
+    torrent: Vec<u8>,
+}
+
+#[cfg(feature = "torrent")]
+impl Drop for Seeder {
+    fn drop(&mut self) {
+        self.rt.block_on(self.session.stop());
+    }
+}
+
+#[cfg(feature = "torrent")]
+fn seeder(file: &Path) -> Seeder {
+    use librqbit::*;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let res = rt
+        .block_on(async {
+            create_torrent(
+                file,
+                CreateTorrentOptions {
+                    name: None,
+                    trackers: vec![],
+                    piece_length: Some(256 * 1024),
+                },
+                &spawn_utils::BlockingSpawner::new(4),
+            )
+            .await
+        })
+        .unwrap();
+    let torrent = res.as_bytes().unwrap().to_vec();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let session = rt
+        .block_on(Session::new_with_opts(
+            file.parent().unwrap().join(".seeder"),
+            SessionOptions {
+                dht: None,
+                persistence: None,
+                listen: Some(ListenerOptions {
+                    listen_addr: addr,
+                    ipv4_only: true,
+                    ..Default::default()
+                }),
+                disable_local_service_discovery: true,
+                disable_trackers: true,
+                ipv4_only: true,
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let h = rt
+        .block_on(session.add_torrent(
+            AddTorrent::from_bytes(torrent.clone()),
+            Some(AddTorrentOptions {
+                output_folder: Some(file.parent().unwrap().to_string_lossy().into_owned()),
+                overwrite: true,
+                disable_trackers: true,
+                ..Default::default()
+            }),
+        ))
+        .unwrap()
+        .into_handle()
+        .unwrap();
+    rt.block_on(h.wait_until_completed()).unwrap();
+    Seeder {
+        rt,
+        session,
+        addr,
+        torrent,
+    }
+}
+
+#[cfg(feature = "torrent")]
+#[test]
+fn torrent_end_to_end_with_plan_and_stats() {
+    let dir = tmpdir("torrent");
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let content = Content::Generated {
+        len: 40_000_000,
+        seed: 7,
+    };
+    std::fs::write(src.join("payload.bin"), content.to_vec()).unwrap();
+    let s = seeder(&src.join("payload.bin"));
+    let tf = dir.join("payload.torrent");
+    std::fs::write(&tf, &s.torrent).unwrap();
+    let dest = dir.join("dest");
+    let peer = s.addr.to_string();
+    let base = [
+        d(&tf),
+        "--dest",
+        d(&dest),
+        "--no-dht",
+        "--no-trackers",
+        "--peer",
+        &peer,
+    ];
+
+    let o = cli(&[&base[..], &["--dry-run"]].concat());
+    let t = text(&o);
+    assert!(o.status.success(), "{t}");
+    assert!(
+        t.contains("payload.bin") && t.contains("DHT         off"),
+        "{t}"
+    );
+    assert!(t.contains("Incoming    off"), "{t}");
+    assert!(!dest.join("payload.bin").exists());
+
+    let o = cli(&[&base[..], &["--stats"]].concat());
+    let t = text(&o);
+    assert!(o.status.success(), "{t}");
+    assert!(t.contains("Downloaded payload.bin"), "{t}");
+    assert!(t.contains("peak private"), "{t}");
+    assert!(read_eq(&dest.join("payload.bin"), &content));
+    assert!(!dest.join(".rivet").exists());
+    for l in t.lines().filter(|l| l.starts_with("stats:")) {
+        println!("{l}");
+    }
+}
+
+#[cfg(feature = "torrent")]
+fn read_eq(p: &Path, c: &Content) -> bool {
+    std::fs::read(p).map(|v| v == c.to_vec()).unwrap_or(false)
+}

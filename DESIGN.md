@@ -80,7 +80,7 @@ later in the doc that disagrees.
 |---|---|
 | `rivet-core` | job model, pipeline stages, decoders, router, limiter, scheduler, state/resume, presets. No UI. Platform-neutral except behind traits |
 | `rivet-platform` | traits `FileSink`, `StorageInfo`, `ProcessLimits`, `Elevation`, `SystemSignals` (fullscreen, battery, metered) + `windows/` impl (windows-sys). Linux impl later |
-| `rivet-torrent` | thin adapter over librqbit, behind the `torrent` feature (`full` build only) |
+| `rivet-core::torrent` | thin adapter over librqbit, behind the `torrent` feature (`full` build only); planned as its own crate, built as a module (see 5f) |
 | `rivet-ui-win32` | native window, owner-drawn controls, process bar, virtual list |
 | `rivet` (bin, GUI subsystem) | GUI entry point |
 | `rivet-cli` (bin, console subsystem) | CLI / silent / dry-run entry point |
@@ -592,8 +592,102 @@ Known limits and trade-offs:
   output writers. The unbuffered (`NO_BUFFERING`) big-file writer, which
   avoids pushing other programs' data out of the OS cache, isn't built yet;
   it comes with `SetFileValidData` in (h).
-* The upload cap is wired as a bucket but has nothing to throttle until
-  torrents ((f)).
+* The upload cap had nothing to throttle until torrents; since (f) it drives
+  librqbit's upload rate limit.
+
+## 5f. Milestone (f): torrents and magnet links (built, `full` build)
+
+* **Where:** `rivet-core/src/torrent/` behind the `torrent` Cargo feature
+  (it replaced the separate `rivet-torrent` crate planned in section 1).
+  `cargo xtask dist --full` builds it into `target/full` and `dist/full`; the
+  lite build doesn't contain any of it and says so when given a magnet link
+  or a `.torrent`.
+* **Flow, the same as an HTTP job:** `Torrent::open` starts librqbit and
+  fetches the metadata: from the `.torrent` file, from its URL, or for a
+  magnet link from peers (with a timeout). It returns a `TorrentPlan` with
+  the file list, where each file goes, the DHT bootstrap hosts and tracker
+  hosts that will be contacted, and per-drive space. `--dry-run` / `--list`
+  stop there. `Torrent::download` then fetches only the picked files.
+* **Storage straight to the destination:** a custom librqbit
+  `StorageFactory` (`torrent/storage.rs`) gives each torrent file its routed
+  path.
+  - Picked files are written to `<destination>.rivet-part` (sparse, low I/O
+    priority if asked, disk cap applied per write) and renamed into place
+    when the torrent completes. Handles are opened with delete sharing, so
+    the rename also works while seeding.
+  - Bytes of files that weren't picked but share a piece with a picked one
+    go to scratch files under `.rivet\t-<hash>\`, deleted at the end. No
+    stray partial files appear in the install folder (tested).
+  - A file this job created and hasn't written yet reports "missing" to
+    librqbit's start-up check, so a fresh job doesn't hash gigabytes of
+    zeros.
+  - Resume: a `.rivet-part` from an earlier run is re-verified piece by
+    piece by librqbit and only missing pieces are fetched.
+  - Cancel removes every file and folder the job created; a stop keeps them.
+* **Picker and routes:** `--include` / `--exclude` / `--route` / `--link`
+  apply to the torrent's files (paths inside the torrent, made safe with the
+  same zip-slip rules as archives). A multi-file torrent goes into
+  `dest\<torrent name>` by default. Existing destinations follow
+  `--overwrite`: fail, skip (the file isn't downloaded) or replace.
+* **Archive torrents** (one file that is a zip, tar, tar.* or .gz/.xz/.zst):
+  extracted into `dest` *while they download*. A bridge (`torrent/bridge.rs`)
+  turns librqbit's file stream into a blocking reader for the normal
+  extractors; librqbit fetches the pieces right after the read position
+  first, so this is the "windowed" picker from section 4. For zip, the
+  central directory is read first (the last pieces are fetched first).
+  7z is extracted once complete. The archive itself sits in `.rivet` and is
+  deleted afterwards unless `--keep-archive`. The picker and routes then
+  apply to the archive's entries.
+* **Limits:** download and upload caps map to librqbit's session rate limits
+  and follow live changes (`down 5M`, `up 1M`). Peers per torrent = 10 × the
+  connection setting (a swarm needs more, slower connections than an HTTP
+  server). The disk cap and low I/O priority apply in the storage, and the
+  thread budget sizes the tokio runtime.
+* **Network footprint and privacy:**
+  - DHT on by default, `--no-dht` to turn it off; its bootstrap hosts are
+    printed before the job (decision 0.3). Trackers can be turned off with
+    `--no-trackers`; `--peer` adds peers by hand.
+  - Nothing is saved: no DHT routing table, no session state, no
+    fast-resume files.
+  - Local peer discovery (LSD multicast) and UPnP are off.
+  - Nothing listens for incoming connections unless `--listen-port` is
+    given. Seeding without it still uploads to peers we connect to.
+  - With DHT on, Windows may ask once whether to allow Rivet through the
+    firewall (the DHT uses a UDP socket). Declining doesn't stop outgoing
+    DHT lookups.
+* **TLS:** librqbit's default HTTP client bundles rustls with the aws-lc
+  crypto library. The full build instead switches reqwest to `native-tls`,
+  which is SChannel on Windows, with certificates checked by Windows like
+  the rest of Rivet. Piece hashing uses the OS crypto API. Together this
+  took the full rivet-cli.exe from 7.9 MiB to 6.0 MiB.
+* **Seeding:** `--seed` keeps uploading after completion until Ctrl+C,
+  `--seed-ratio R` and `--seed-time MIN` stop it earlier. Files are already
+  in their final place while seeding.
+* **Testing:** a librqbit seeder on 127.0.0.1 (no DHT, trackers or LSD) in
+  the test process. The tests cover:
+  - multi-file, magnet (metadata from the peer), and `.torrent` sources;
+  - selection without stray files, and routes;
+  - zip and tar.gz extracted while downloading, 7z after completion, and
+    `--keep-archive`;
+  - the download cap, cancel rollback, interrupt and resume, overwrite
+    policies, and seeding for a set time;
+  - a CLI end-to-end run with `--dry-run` and `--stats`, and the lite
+    build's "needs the full build" error.
+
+Known limits and trade-offs:
+* **No web seeds (BEP 19 / `url-list`).** librqbit doesn't implement them,
+  so the spec's "web seeds + hybrid HTTP/torrent" isn't in this milestone.
+  A torrent whose only source is its web seed won't download. **Decided
+  (2026-11-18): deferred.** When it's picked up, it gets built as a small
+  patch to librqbit (piece requests served from HTTP ranges), not as a
+  torrent engine of our own.
+* Only single-archive torrents are extracted. A multi-file torrent with
+  archives inside is installed as files.
+* The torrent's own piece hashes are the integrity check; `--sha256` and
+  friends apply to HTTP jobs only.
+* After a stop, an archive torrent's extraction restarts reading the archive
+  from the start (the downloaded part is local by then). It keeps a resume
+  log like a local extraction, but this path doesn't have its own test yet.
 
 ## 6. Build environment
 * Rust stable, `x86_64-pc-windows-msvc` target, with Visual Studio 2022 Build

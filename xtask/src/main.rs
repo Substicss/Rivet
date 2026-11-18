@@ -1,14 +1,39 @@
 //! Build and release tasks.
 //!
-//!   cargo xtask dist                  release build -> dist/lite/, enforce size budget
-//!   cargo xtask package               dist + itch.io-ready folder and zip
+//!   cargo xtask dist [--full]         release build -> dist/lite/ (or dist/full/), enforce size budget
+//!   cargo xtask package [--full]      dist + itch.io-ready folder and zip
 //!   cargo xtask package --butler user/game:windows
 //!                                     ...and upload with itch.io's `butler push`
+//!
+//! `lite` is HTTP + archives (budget 3 MiB per exe). `full` adds torrents and
+//! magnet links (budget 6 MiB); it builds into its own target folder so the
+//! two never overwrite each other.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
 
-const LITE_BUDGET: u64 = 3 * 1024 * 1024;
+const MIB: u64 = 1024 * 1024;
+
+struct Variant {
+    name: &'static str,
+    budget: u64,
+    features: &'static [&'static str],
+    target_dir: &'static str,
+}
+
+const LITE: Variant = Variant {
+    name: "lite",
+    budget: 3 * MIB,
+    features: &[],
+    target_dir: "target",
+};
+
+const FULL: Variant = Variant {
+    name: "full",
+    budget: 6 * MIB,
+    features: &["--features", "rivet-cli/torrent"],
+    target_dir: "target/full",
+};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const EXES: [&str; 2] = ["rivet.exe", "rivet-cli.exe"];
 
@@ -20,20 +45,18 @@ fn main() {
             .position(|a| a == name)
             .and_then(|i| args.get(i + 1).cloned())
     };
-    if flag("--full") {
-        die("the `full` (torrent) build arrives in milestone (f); only `lite` exists so far");
-    }
+    let v = if flag("--full") { &FULL } else { &LITE };
     match args.first().map(String::as_str) {
         Some("dist") => {
-            dist();
+            dist(v);
         }
         Some("package") => {
-            let dir = dist();
-            package(&dir, value("--butler").as_deref());
+            let dir = dist(v);
+            package(v, &dir, value("--butler").as_deref());
         }
         _ => {
             eprintln!(
-                "usage:\n  cargo xtask dist\n  cargo xtask package [--butler <user/game:channel>]"
+                "usage:\n  cargo xtask dist [--full]\n  cargo xtask package [--full] [--butler <user/game:channel>]"
             );
             exit(2);
         }
@@ -52,38 +75,38 @@ fn root() -> PathBuf {
         .to_path_buf()
 }
 
-/// Release build of both executables into dist/lite, with the size budget check.
-fn dist() -> PathBuf {
+/// Release build of both executables into dist/<variant>, with the size budget check.
+fn dist(v: &Variant) -> PathBuf {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let root = root();
     let ok = Command::new(cargo)
         .args(["build", "--release", "-p", "rivet-cli", "-p", "rivet-gui"])
+        .args(v.features)
+        .arg("--target-dir")
+        .arg(root.join(v.target_dir))
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
     if !ok {
         die("release build failed");
     }
-    let root = root();
-    let out = root.join("dist").join("lite");
+    let out = root.join("dist").join(v.name);
     std::fs::create_dir_all(&out).unwrap();
     let mut over = false;
     println!(
-        "{:<16} {:>12} {:>10}  budget {:.2} MiB",
+        "{:<16} {:>12} {:>10}  {} build, budget {:.2} MiB",
         "binary",
         "bytes",
         "MiB",
-        LITE_BUDGET as f64 / 1048576.0
+        v.name,
+        v.budget as f64 / 1048576.0
     );
     for exe in EXES {
-        let src = root.join("target/release").join(exe);
+        let src = root.join(v.target_dir).join("release").join(exe);
         let len = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
         std::fs::copy(&src, out.join(exe)).expect("copy to dist");
-        let flag = if len > LITE_BUDGET {
-            "  OVER BUDGET"
-        } else {
-            ""
-        };
-        over |= len > LITE_BUDGET;
+        let flag = if len > v.budget { "  OVER BUDGET" } else { "" };
+        over |= len > v.budget;
         println!("{exe:<16} {len:>12} {:>10.3}{flag}", len as f64 / 1048576.0);
     }
     if over {
@@ -106,13 +129,19 @@ Quick start (Command Prompt or PowerShell, in this folder):
     rivet-cli https://example.com/big.iso --mirror https://mirror.example.org/big.iso
     rivet-cli https://example.com/game.zip --dest D:\\Games\\Game     (extracts while downloading)
     rivet-cli C:\\Downloads\\package.7z --dest C:\\Apps\\Package       (extracts a local archive)
-    rivet-cli --help
+{TORRENT}    rivet-cli --help
 
 Ctrl+C stops a download and keeps the partial file. Run the same command again
 to resume it.
 
-Rivet only connects to the links you give it. No telemetry, no ads, no installer.
+Rivet only connects to the links you give it{PEERS}. No telemetry, no ads, no installer.
 ";
+
+// No `\` line continuation here: it would eat the first line's indent.
+const TORRENT_EXAMPLES: &str = concat!(
+    "    rivet-cli \"magnet:?xt=urn:btih:...\" --dest D:\\Downloads            (torrent / magnet link)\n",
+    "    rivet-cli game.torrent --dest D:\\Games --include \"*.exe;*.dll;data/**\"\n",
+);
 
 const ITCH_TOML: &str = "\
 # itch.io app manifest: https://itch.io/docs/itch/integrating/manifest.html
@@ -122,9 +151,14 @@ path = \"rivet.exe\"
 ";
 
 /// Folder + zip laid out for itch.io (upload either; butler prefers the folder).
-fn package(dist: &Path, butler: Option<&str>) {
+fn package(v: &Variant, dist: &Path, butler: Option<&str>) {
     let root = root();
-    let name = format!("rivet-{VERSION}-windows-x64");
+    let full = v.name == "full";
+    let name = if full {
+        format!("rivet-{VERSION}-full-windows-x64")
+    } else {
+        format!("rivet-{VERSION}-windows-x64")
+    };
     let stage = root.join("dist").join("itch").join(&name);
     let _ = std::fs::remove_dir_all(&stage);
     std::fs::create_dir_all(&stage).unwrap();
@@ -135,6 +169,15 @@ fn package(dist: &Path, butler: Option<&str>) {
         stage.join("README.txt"),
         PLAYER_README
             .replace("{VERSION}", VERSION)
+            .replace("{TORRENT}", if full { TORRENT_EXAMPLES } else { "" })
+            .replace(
+                "{PEERS}",
+                if full {
+                    " (and, for torrents, to the swarm's peers, its trackers and the DHT)"
+                } else {
+                    ""
+                },
+            )
             .replace('\n', "\r\n"),
     )
     .unwrap();
@@ -187,7 +230,9 @@ fn package(dist: &Path, butler: Option<&str>) {
             }
         }
         None => println!(
-            "upload: drag the zip onto your itch.io project page, or run\n  cargo xtask package --butler <your-itch-user>/<project>:windows"
+            "upload: drag the zip onto your itch.io project page, or run\n  cargo xtask package{} --butler <your-itch-user>/<project>:{}",
+            if full { " --full" } else { "" },
+            if full { "windows-full" } else { "windows" }
         ),
     }
     println!(
