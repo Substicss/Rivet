@@ -52,6 +52,95 @@ pub struct Request {
     pub torrent: TorrentOpts,
     /// Shortcuts, PATH, Apps & Features... after a successful install.
     pub post: rivet_core::install::PostInstall,
+    /// Automatic rules (handed to the elevated helper when one runs the job).
+    pub auto: rivet_core::auto::AutoRules,
+    /// Exclude the destination from Defender scanning during the install.
+    pub defender: bool,
+    /// The main window (owns the UAC prompt).
+    pub owner: isize,
+}
+
+/// Does this job run in the elevated helper (a destination this user
+/// can't write to, or the opt-in Defender exclusion)?
+pub fn needs_helper(r: &Request) -> bool {
+    if rivet_platform::storage::is_elevated() {
+        return false;
+    }
+    if r.defender || std::env::var_os("RIVET_FORCE_HELPER").is_some() {
+        return true;
+    }
+    let dest = std::path::absolute(&r.spec.dest_dir).unwrap_or_else(|_| r.spec.dest_dir.clone());
+    !rivet_platform::elevate::can_write(&dest)
+        || r.spec.rules.iter().any(|x| !rivet_platform::elevate::can_write(&x.target))
+}
+
+/// Run the job in the elevated helper; its progress lands in `progress`.
+fn run_helper(r: &Request, progress: &Progress, control: &Control) -> Result<Outcome, Error> {
+    let tf = rivet_core::helper::TorrentFlags {
+        no_dht: !r.torrent.dht,
+        seed: r.torrent.seed,
+        seed_ratio: r.torrent.seed_ratio,
+        ..Default::default()
+    };
+    let args = rivet_core::helper::job_args(&r.spec, &tf, &r.auto, &r.post)
+        .map_err(|m| Error::new(ErrorKind::Usage, m))?;
+    // Whole lines of the helper's output: (stdout, stderr).
+    let text = Mutex::new((String::new(), String::new()));
+    let on_text = |err: bool, t: &str| {
+        let mut g = text.lock().unwrap();
+        if err { g.1.push_str(t) } else { g.0.push_str(t) }
+    };
+    let dest = std::path::absolute(&r.spec.dest_dir).unwrap_or_else(|_| r.spec.dest_dir.clone());
+    let d = rivet_core::helper::run_elevated(
+        args,
+        r.defender.then_some(dest),
+        Vec::new(),
+        progress,
+        control,
+        &r.spec.limits,
+        &on_text,
+        Some(r.owner),
+    )?;
+    let (out, err) = text.into_inner().unwrap();
+    let lines = |s: &str| s.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect::<Vec<_>>();
+    let (out, err) = (lines(&out), lines(&err));
+    let warnings: Vec<String> = out
+        .iter()
+        .chain(err.iter())
+        .filter_map(|l| l.strip_prefix("warning: ").map(String::from))
+        .collect();
+    let checking = r.spec.check != extract::Check::Off;
+    if d.code == 0 || (checking && d.code == 5) {
+        let summary = out
+            .iter()
+            .rev()
+            .find(|l| !l.starts_with("warning:") && !l.starts_with("note:"))
+            .cloned()
+            .unwrap_or_else(|| "Done.".into());
+        return Ok(Outcome {
+            summary,
+            warnings,
+            problems: d.code == 5,
+            installed: None, // the helper did any post-install steps
+        });
+    }
+    let kind = match d.code {
+        2 => ErrorKind::Usage,
+        3 => ErrorKind::Network,
+        4 => ErrorKind::Disk,
+        5 => ErrorKind::Integrity,
+        6 => ErrorKind::Exists,
+        130 if matches!(control.stopped(), Some(rivet_core::control::StopReason::Cancel)) => ErrorKind::Cancelled,
+        130 => ErrorKind::Interrupted,
+        _ => ErrorKind::Other,
+    };
+    let msg = err
+        .iter()
+        .rev()
+        .find_map(|l| l.strip_prefix("error: "))
+        .map(String::from)
+        .unwrap_or_else(|| format!("The installer helper stopped (exit code {})", d.code));
+    Err(Error::new(kind, msg))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,6 +254,13 @@ fn run(rx: Receiver<Cmd>, events: Arc<Mutex<VecDeque<Event>>>, notify: impl Fn()
                     let _ = w; // shown by the CLI; the GUI shows limits live instead
                 }
                 let res = match kind_of(&r.spec.url) {
+                    _ if needs_helper(&r) => {
+                        #[cfg(feature = "torrent")]
+                        {
+                            held = None; // the helper plans its own
+                        }
+                        run_helper(&r, &progress, &control)
+                    }
                     #[cfg(feature = "torrent")]
                     Some(Kind::Torrent) => {
                         let t = match held.take() {
@@ -215,6 +311,25 @@ fn free_line(dir: &Path, need: Option<u64>) -> Option<(String, Tone)> {
     })
 }
 
+/// A destination this user can't write to: say so before Start.
+fn admin_line(dest: &Path) -> Option<(String, Tone)> {
+    let dest = std::path::absolute(dest).unwrap_or_else(|_| dest.to_path_buf());
+    (!rivet_platform::storage::is_elevated() && !rivet_platform::elevate::can_write(&dest)).then(|| {
+        (
+            "Needs administrator rights here: Windows asks when you start".into(),
+            Tone::Strong,
+        )
+    })
+}
+
+/// Installs with this many files get a note about Defender's scanning.
+const DEFENDER_HINT_FILES: usize = 1000;
+
+fn defender_note(files: usize) -> Option<&'static str> {
+    (files >= DEFENDER_HINT_FILES && rivet_platform::defender::realtime_scanning() == Some(true))
+        .then_some("Defender scans each new file (More can pause that for this folder)")
+}
+
 fn plan_http(spec: &DownloadSpec, control: &Control) -> Result<PlanInfo, Error> {
     let p = download::plan(spec, control)?;
     let mut lines = vec![(
@@ -248,8 +363,18 @@ fn plan_http(spec: &DownloadSpec, control: &Control) -> Result<PlanInfo, Error> 
     if p.resume_from > 0 {
         facts.push(format!("{} already downloaded", human(p.resume_from)));
     }
+    if spec.extract
+        && let Some(n) = p
+            .entries
+            .as_ref()
+            .and_then(|e| defender_note(e.iter().filter(|e| !e.dir).count()))
+    {
+        facts.push(n.into());
+    }
     lines.push((facts.join("  ·  "), Tone::Normal));
-    if let Some(l) = free_line(&spec.dest_dir, p.total) {
+    if let Some(l) = admin_line(&spec.dest_dir) {
+        lines.push(l);
+    } else if let Some(l) = free_line(&spec.dest_dir, p.total) {
         lines.push(l);
     }
     let routed = spec.extract;
@@ -291,15 +416,19 @@ fn plan_local(spec: &DownloadSpec) -> Result<PlanInfo, Error> {
     let size = std::fs::metadata(path).map(|m| m.len()).ok();
     let entries = extract::list_file(path)?;
     let bytes: u64 = entries.iter().filter(|e| !e.dir).map(|e| e.size).sum();
+    let files = entries.iter().filter(|e| !e.dir).count();
     let mut lines = vec![(
         format!(
-            "Local archive  ·  {} files, {} unpacked  ·  nothing is downloaded",
-            entries.iter().filter(|e| !e.dir).count(),
-            human(bytes)
+            "Local archive  ·  {} files, {} unpacked  ·  nothing is downloaded{}",
+            files,
+            human(bytes),
+            defender_note(files).map(|n| format!("  ·  {n}")).unwrap_or_default()
         ),
         Tone::Strong,
     )];
-    if let Some(l) = free_line(&spec.dest_dir, Some(bytes)) {
+    if let Some(l) = admin_line(&spec.dest_dir) {
+        lines.push(l);
+    } else if let Some(l) = free_line(&spec.dest_dir, Some(bytes)) {
         lines.push(l);
     }
     Ok(PlanInfo {
@@ -365,6 +494,11 @@ fn torrent_info(p: &rivet_core::torrent::TorrentPlan) -> PlanInfo {
                     human(v.free.unwrap_or(0))
                 ),
                 Tone::Normal,
+            )
+        } else if v.too_big() {
+            (
+                format!("Drive {}: {}", v.root.display(), v.problem().unwrap_or_default()),
+                Tone::Warn,
             )
         } else {
             (

@@ -70,6 +70,14 @@ impl ByteMap {
             a.store(0, Relaxed);
         }
     }
+    /// Set block `b` (mirroring another process's map).
+    pub fn set_block(&self, b: usize, received: u64, written: u64) {
+        if b < MAP_BLOCKS {
+            self.received[b].store(received, Relaxed);
+            self.written[b].store(written, Relaxed);
+        }
+    }
+
     /// (received, written) bytes of block `b`.
     pub fn block(&self, b: usize) -> (u64, u64) {
         (

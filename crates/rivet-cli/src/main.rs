@@ -94,6 +94,16 @@ AUTOMATIC (all off unless asked; the job resumes or speeds up again by itself):
                                and/or limits; first match wins (repeatable), e.g.
                                \"mon-fri 09:00-17:00 download=5M\"  \"22:00-07:00 max\"
 
+ADMINISTRATOR RIGHTS (asked for only when needed, never at start):
+    A destination you can't write to (e.g. under Program Files) is installed
+    by an elevated helper: Windows asks first (UAC). It runs only this job.
+        --defender-exclusion   Exclude the destination from Microsoft Defender
+                               scanning during this install (much faster for
+                               many small files; asks for administrator rights;
+                               removed when the job ends)
+        --remove-defender-exclusions
+                               Remove exclusions an interrupted job left behind
+
 OTHER:
         --window <MIB>         Streaming extraction read-ahead (RAM) [default: 16]
         --sha256 <HEX>         Verify SHA-256 while downloading
@@ -131,8 +141,9 @@ enum ExtractMode {
     No,
 }
 
-const ARCHIVE_EXT: [&str; 13] = [
+const ARCHIVE_EXT: [&str; 14] = [
     ".zip",
+    ".iso",
     ".tar",
     ".tgz",
     ".tar.gz",
@@ -180,6 +191,8 @@ struct Args {
     post: rivet_core::install::PostInstall,
     /// Automatic rules (pause/slow down, schedules, CPU target).
     auto: rivet_core::auto::AutoRules,
+    /// Exclude the destination from Defender scanning during the job.
+    defender: bool,
     list: bool,
     profile: rivet_core::limits::Profile,
     extract: ExtractMode,
@@ -188,9 +201,11 @@ struct Args {
     stats: bool,
 }
 
-fn parse_args() -> Result<Option<Args>, String> {
+fn parse_args(argv: Vec<std::ffi::OsString>) -> Result<Option<Args>, String> {
     use lexopt::prelude::*;
-    let mut p = lexopt::Parser::from_env();
+    let mut p = lexopt::Parser::from_args(argv.clone());
+    let mut skips: Vec<String> = Vec::new();
+    let mut defender = false;
     let mut url: Option<String> = None;
     let mut sources: Vec<String> = Vec::new();
     let mut then = rivet_platform::power::AfterJob::Nothing;
@@ -211,7 +226,7 @@ fn parse_args() -> Result<Option<Args>, String> {
     // A preset is the starting point; every flag on the command line wins.
     let mut save_preset: Option<PathBuf> = None;
     let preset = {
-        let a: Vec<std::ffi::OsString> = std::env::args_os().collect();
+        let a = &argv;
         match a
             .iter()
             .position(|x| x == "--preset")
@@ -411,6 +426,12 @@ fn parse_args() -> Result<Option<Args>, String> {
                     auto.schedule.push(rivet_core::auto::ScheduleEntry::parse(&v)?);
                 }
             }
+            Long("skip") => skips.push(val(&mut p)?.replace('\\', "/").to_lowercase()),
+            Long("limits") => {
+                let s = rivet_core::helper::parse_limits_text(&val(&mut p)?)?;
+                ov.push(Box::new(move |x| *x = s.clone()));
+            }
+            Long("defender-exclusion") => defender = true,
             Long("cpu") => {
                 let v: u32 = n(&mut p, "--cpu")?;
                 if !(1..=100).contains(&v) {
@@ -575,6 +596,9 @@ fn parse_args() -> Result<Option<Args>, String> {
             .exclude
             .extend(rivet_core::route::glob::parse_list(e)?);
     }
+    if !skips.is_empty() {
+        spec.select.skip = Arc::new(skips.into_iter().collect());
+    }
     if spec.buffer_size == 0 || spec.buffers < 2 {
         return Err("--buffers must be at least 2 and --buffer-size at least 4".into());
     }
@@ -625,6 +649,7 @@ fn parse_args() -> Result<Option<Args>, String> {
     Ok(Some(Args {
         post,
         auto,
+        defender,
         spec,
         torrent: is_torrent.then(|| ta.clone()),
         sources,
@@ -641,6 +666,9 @@ fn parse_args() -> Result<Option<Args>, String> {
 }
 
 static CONTROL: OnceLock<Arc<Control>> = OnceLock::new();
+
+/// Installs with at least this many files get the Defender note.
+const DEFENDER_HINT_FILES: u64 = 1000;
 
 /// What automatic rules changed, printed by the progress line's thread so
 /// it doesn't garble the line.
@@ -660,6 +688,7 @@ fn exit_code(kind: ErrorKind) -> u8 {
         ErrorKind::Integrity => 5,
         ErrorKind::Exists => 6,
         ErrorKind::Interrupted | ErrorKind::Cancelled => 130,
+        ErrorKind::Other => 1,
     }
 }
 
@@ -698,6 +727,16 @@ impl Out {
         }
         let _ = e.flush();
     }
+    /// A line on stdout, clearing the progress line first.
+    fn stdout_line(&self, msg: &str) {
+        let mut shown = self.lock.lock().unwrap();
+        if self.tty && *shown > 0 && !self.silent {
+            let _ = write!(std::io::stderr(), "\r{:width$}\r", "", width = *shown);
+            *shown = 0;
+        }
+        println!("{msg}");
+    }
+
     fn end_progress(&self) {
         let mut shown = self.lock.lock().unwrap();
         if self.tty && *shown > 0 && !self.silent {
@@ -822,10 +861,227 @@ impl Args {
 
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).map(String::as_str) == Some("--worker") {
+        return worker_main(&argv);
+    }
     if argv.iter().any(|a| a == "--uninstall") {
         return uninstall_main(&argv);
     }
-    let args = match parse_args() {
+    if argv.iter().any(|a| a == "--remove-defender-exclusions") {
+        return remove_exclusions_main();
+    }
+    run_main(std::env::args_os().skip(1).collect())
+}
+
+/// The helper started through UAC: run exactly the job it was given.
+static WORKER: OnceLock<Arc<rivet_core::helper::Worker>> = OnceLock::new();
+
+fn worker_main(argv: &[String]) -> ExitCode {
+    use std::io::Read;
+    let (Some(job), Some(sha)) = (argv.get(2), argv.get(3)) else {
+        return ExitCode::from(2);
+    };
+    let w = match rivet_core::helper::Worker::connect(std::path::Path::new(job), sha) {
+        Ok(w) => Arc::new(w),
+        Err(_) => return ExitCode::from(2),
+    };
+    let _ = WORKER.set(w.clone());
+    // Everything this process prints goes to the parent.
+    let mut cap = rivet_platform::elevate::capture_std().ok();
+    let mut forwarders = Vec::new();
+    if let Some(c) = cap.as_mut() {
+        let (o, e) = c.readers();
+        for (mut pipe, err) in [(o, false), (e, true)] {
+            let w = w.clone();
+            forwarders.push(std::thread::spawn(move || {
+                let mut b = [0u8; 8192];
+                while let Ok(n @ 1..) = pipe.read(&mut b) {
+                    w.text(err, &String::from_utf8_lossy(&b[..n]));
+                }
+            }));
+        }
+    }
+    let code = if !w.job.undo.is_empty() {
+        for d in &w.job.undo {
+            match rivet_platform::defender::remove_exclusion(d) {
+                Ok(()) => {
+                    rivet_core::helper::mark_exclusion(d, false);
+                    println!("Removed the Defender exclusion for {}", d.display());
+                }
+                Err(e) => eprintln!("error: couldn't remove the Defender exclusion for {}: {e}", d.display()),
+            }
+        }
+        ExitCode::SUCCESS
+    } else {
+        let mut excluded = None;
+        if let Some(d) = &w.job.defender {
+            // Noted first, so a crash leaves a reminder to undo it.
+            rivet_core::helper::mark_exclusion(d, true);
+            match rivet_platform::defender::add_exclusion(d) {
+                Ok(()) => {
+                    excluded = Some(d.clone());
+                    println!("Defender won't scan {} until this install ends", d.display());
+                }
+                Err(e) => {
+                    rivet_core::helper::mark_exclusion(d, false);
+                    eprintln!("warning: couldn't add the Defender exclusion ({e}); installing with scanning on");
+                }
+            }
+        }
+        let code = run_main(w.job.args.iter().map(Into::into).collect());
+        if let Some(d) = excluded {
+            match rivet_platform::defender::remove_exclusion(&d) {
+                Ok(()) => {
+                    rivet_core::helper::mark_exclusion(&d, false);
+                    println!("Defender scans {} again", d.display());
+                }
+                Err(e) => eprintln!(
+                    "warning: couldn't remove the Defender exclusion for {} ({e}); run rivet-cli --remove-defender-exclusions",
+                    d.display()
+                ),
+            }
+        }
+        code
+    };
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    if let Some(c) = cap.as_mut() {
+        c.close();
+    }
+    for f in forwarders {
+        let _ = f.join();
+    }
+    let n = (0..=255u8).find(|&n| ExitCode::from(n) == code).unwrap_or(1);
+    w.done(n);
+    code
+}
+
+/// `--remove-defender-exclusions`: undo what an interrupted job left on.
+fn remove_exclusions_main() -> ExitCode {
+    let pending = rivet_core::helper::pending_exclusions();
+    if pending.is_empty() {
+        println!("No Defender exclusions from Rivet are waiting to be removed.");
+        return ExitCode::SUCCESS;
+    }
+    let control = Control::new();
+    let progress = Progress::default();
+    let limits = Arc::new(rivet_core::limits::Limits::default());
+    let out = |err: bool, t: &str| {
+        if err {
+            eprint!("{t}");
+        } else {
+            print!("{t}");
+        }
+    };
+    match rivet_core::helper::run_elevated(Vec::new(), None, pending, &progress, &control, &limits, &out, None) {
+        Ok(d) => ExitCode::from(d.code),
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(exit_code(e.kind))
+        }
+    }
+}
+
+/// Does this job have to run in the elevated helper?
+fn needs_helper(a: &Args) -> bool {
+    if a.dry_run || WORKER.get().is_some() || rivet_platform::storage::is_elevated() {
+        return false;
+    }
+    if a.defender || std::env::var_os("RIVET_FORCE_HELPER").is_some() {
+        return true;
+    }
+    let dest = abs(&a.spec.dest_dir);
+    !rivet_platform::elevate::can_write(&dest)
+        || a.spec.rules.iter().any(|r| !rivet_platform::elevate::can_write(&r.target))
+}
+
+/// Run one job in the elevated helper, showing its progress here.
+fn run_in_helper(a: &Args, control: &Arc<Control>) -> ExitCode {
+    let tf = rivet_core::helper::TorrentFlags {
+        no_dht: a.ta.no_dht,
+        no_trackers: a.ta.no_trackers,
+        peers: a.ta.peers.iter().map(|p| p.to_string()).collect(),
+        listen_port: a.ta.listen_port,
+        seed: a.ta.seed,
+        seed_ratio: a.ta.seed_ratio,
+        seed_time: a.ta.seed_time,
+    };
+    let job = match rivet_core::helper::job_args(&a.spec, &tf, &a.auto, &a.post) {
+        Ok(j) => j,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let out = Out {
+        tty: std::io::stderr().is_terminal(),
+        silent: a.silent,
+        lock: Mutex::new(0),
+    };
+    let dest = abs(&a.spec.dest_dir);
+    if !a.silent {
+        eprintln!(
+            "{} needs administrator rights{}: Windows will ask (only this job runs with them)",
+            if a.defender && rivet_platform::elevate::can_write(&dest) {
+                "Excluding the destination from Defender".to_string()
+            } else {
+                format!("Writing to {}", dest.display())
+            },
+            if a.defender { " (and a temporary Defender exclusion)" } else { "" }
+        );
+    }
+    let progress = Progress::default();
+    let done = AtomicBool::new(false);
+    // Whole lines only, so they don't mix with the progress line.
+    let pending = Mutex::new([String::new(), String::new()]);
+    let on_text = |err: bool, t: &str| {
+        let mut p = pending.lock().unwrap();
+        let buf = &mut p[err as usize];
+        buf.push_str(t);
+        while let Some(i) = buf.find('\n') {
+            let line: String = buf.drain(..=i).collect();
+            let line = line.trim_end_matches(['\r', '\n']);
+            if err {
+                out.line(line);
+            } else {
+                out.stdout_line(line);
+            }
+        }
+    };
+    let r = std::thread::scope(|s| {
+        if !a.silent {
+            s.spawn(|| progress_loop(&progress, &done, &out, &a.spec.limits, a.torrent.is_some()));
+        }
+        let r = rivet_core::helper::run_elevated(
+            job,
+            a.defender.then(|| dest.clone()),
+            Vec::new(),
+            &progress,
+            control,
+            &a.spec.limits,
+            &on_text,
+            None,
+        );
+        done.store(true, Ordering::Relaxed);
+        r
+    });
+    for (i, rest) in std::mem::take(&mut *pending.lock().unwrap()).into_iter().enumerate() {
+        if !rest.is_empty() {
+            on_text(i == 1, &format!("{rest}\n"));
+        }
+    }
+    out.end_progress();
+    match r {
+        Ok(d) => ExitCode::from(d.code),
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(exit_code(e.kind))
+        }
+    }
+}
+
+fn run_main(argv: Vec<std::ffi::OsString>) -> ExitCode {
+    let args = match parse_args(argv) {
         Ok(Some(a)) => a,
         Ok(None) => return ExitCode::SUCCESS,
         Err(e) => {
@@ -835,8 +1091,13 @@ fn main() -> ExitCode {
     };
     rivet_platform::process::on_console_interrupt(on_ctrl_c);
     let control = CONTROL.get_or_init(|| Arc::new(Control::new())).clone();
-    // Automatic rules watch the system for the whole run (no thread when off).
-    let _auto = if args.dry_run {
+    if let Some(w) = WORKER.get() {
+        w.serve(control.clone(), args.spec.limits.clone());
+    }
+    let helper = needs_helper(&args);
+    // Automatic rules watch the system for the whole run (no thread when
+    // off); with a helper, they run there.
+    let _auto = if args.dry_run || helper {
         None
     } else {
         let silent = args.silent;
@@ -871,7 +1132,11 @@ fn main() -> ExitCode {
         if n > 1 && !args.silent {
             eprintln!("[{}/{n}] {src}", i + 1);
         }
-        let code = run_one(a, &control, Instant::now());
+        let code = if needs_helper(&a) {
+            run_in_helper(&a, &control)
+        } else {
+            run_one(a, &control, Instant::now())
+        };
         for note in std::mem::take(&mut *AUTO_NOTES.lock().unwrap()) {
             eprintln!("{note}");
         }
@@ -959,7 +1224,7 @@ fn run_one(args: Args, control: &Arc<Control>, t0: Instant) -> ExitCode {
         }
         out.line(&format!("Extracting {}", args.spec.url));
         let r = std::thread::scope(|s| {
-            if !args.silent {
+            if !args.silent || WORKER.get().is_some() {
                 s.spawn(|| progress_loop(&progress, &done, &out, &args.spec.limits, false));
             }
             for w in args.spec.limits.apply_os() {
@@ -1069,7 +1334,9 @@ fn run_one(args: Args, control: &Arc<Control>, t0: Instant) -> ExitCode {
     };
 
     let result = std::thread::scope(|s| {
-        if !args.silent {
+        if WORKER.get().is_some() {
+            s.spawn(|| progress_loop(&progress, &done, &out, &args.spec.limits, false));
+        } else if !args.silent {
             s.spawn(|| progress_loop(&progress, &done, &out, &args.spec.limits, false));
             if std::io::stdin().is_terminal() {
                 let limits = args.spec.limits.clone();
@@ -1216,6 +1483,13 @@ fn uninstall_main(argv: &[String]) -> ExitCode {
     let quiet = argv.iter().any(|a| a == "--quiet");
     let from_temp = argv.iter().any(|a| a == "--from-temp");
     let record = std::path::Path::new(record);
+    if argv.iter().any(|a| a == "--elevated") {
+        // The copy started through UAC by the one below.
+        return match rivet_core::install::uninstall_elevated(record) {
+            Ok(_) => ExitCode::SUCCESS,
+            Err(e) => ExitCode::from(exit_code(e.kind)),
+        };
+    }
     if !from_temp {
         let extra: Vec<&str> = if quiet { vec!["--quiet"] } else { vec![] };
         match rivet_core::install::relaunch_from_temp(record, &extra) {
@@ -1226,6 +1500,31 @@ fn uninstall_main(argv: &[String]) -> ExitCode {
                 return ExitCode::from(exit_code(e.kind));
             }
         }
+    }
+    if rivet_core::install::needs_elevation(record) {
+        if !quiet {
+            eprintln!("This program was installed with administrator rights: Windows will ask to remove it");
+        }
+        let r = rivet_core::install::uninstall_as_admin(record, None);
+        if from_temp {
+            rivet_core::install::delete_self_later();
+        }
+        return match r {
+            Ok(0) => {
+                if !quiet {
+                    println!("Uninstalled (with administrator rights)");
+                }
+                ExitCode::SUCCESS
+            }
+            Ok(code) => {
+                eprintln!("error: the uninstall with administrator rights failed (exit code {code})");
+                ExitCode::from(code.min(255) as u8)
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::from(exit_code(e.kind))
+            }
+        };
     }
     let r = rivet_core::install::uninstall(record);
     if from_temp {
@@ -1358,14 +1657,14 @@ fn print_layout_for(
     }
     let mut ok = true;
     for v in &l.volumes {
-        let fits = v.fits();
-        ok &= fits;
+        let problem = v.problem();
+        ok &= problem.is_none();
         println!(
             "  drive {:<10} needs {:>10}, {} free{}",
             v.root.display(),
             human(v.bytes),
             v.free.map(human).unwrap_or("?".into()),
-            if fits { "" } else { "   NOT ENOUGH SPACE" }
+            problem.map(|p| format!("   {p}")).unwrap_or_default()
         );
     }
     for r in router.unlinkable_rules() {
@@ -1430,6 +1729,13 @@ fn print_extract_report(
     if s.skipped_selection > 0 {
         extra.push(format!("{} not selected", s.skipped_selection));
     }
+    if s.unbuffered > 0 {
+        extra.push(format!(
+            "{} big {} written around the file cache",
+            s.unbuffered,
+            if s.unbuffered == 1 { "file" } else { "files" }
+        ));
+    }
     println!(
         "Extracted {} files and {} folders ({}) from {} into {} in {:.2}s{}",
         s.files,
@@ -1446,6 +1752,16 @@ fn print_extract_report(
     );
     for (link, target) in &s.links {
         println!("  linked {} -> {}", link.display(), target.display());
+    }
+    let excluded = WORKER.get().is_some_and(|w| w.job.defender.is_some());
+    if s.files >= DEFENDER_HINT_FILES
+        && !excluded
+        && rivet_platform::defender::realtime_scanning() == Some(true)
+    {
+        println!(
+            "  note: Microsoft Defender scanned each of these {} files as it was written, which slows installs like this. --defender-exclusion turns that off for the destination during an install (asks for administrator rights; removed afterwards).",
+            s.files
+        );
     }
     for w in rep.warnings.iter().chain(s.warnings.iter()).take(10) {
         println!("  warning: {w}");
@@ -1551,6 +1867,15 @@ fn progress_loop(
     peers: bool,
 ) {
     let mut mon = rivet_core::limits::Monitor::new(limits, progress);
+    if let Some(w) = WORKER.get() {
+        // The helper: report to the parent instead of drawing a line.
+        while !done.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(100));
+            w.progress(progress, &mon.sample(limits, progress));
+        }
+        w.progress(progress, &mon.sample(limits, progress));
+        return;
+    }
     let interval = if out.tty {
         Duration::from_millis(200)
     } else {
@@ -1779,7 +2104,9 @@ fn torrent_job(
         _ => {}
     };
     let result = std::thread::scope(|s| {
-        if !args.silent {
+        if WORKER.get().is_some() {
+            s.spawn(|| progress_loop(&progress, &done, out, &args.spec.limits, true));
+        } else if !args.silent {
             s.spawn(|| progress_loop(&progress, &done, out, &args.spec.limits, true));
             if std::io::stdin().is_terminal() {
                 let limits = args.spec.limits.clone();

@@ -66,6 +66,7 @@ fn parse_args() -> app::Args {
             "--uninstall-entry" => a.post.uninstall_entry = true,
             "--portable" => a.post.portable = true,
             "--run" => a.post.run = it.next(),
+            "--defender-exclusion" => a.defender = true,
             "--auto" => {
                 if let Some(v) = it.next() {
                     let _ = a.auto.parse_reactions(&v);
@@ -140,6 +141,13 @@ fn uninstall(argv: &[String]) -> i32 {
         return 2;
     };
     let quiet = argv.iter().any(|a| a == "--quiet");
+    if argv.iter().any(|a| a == "--elevated") {
+        // The copy started through UAC below: no windows of its own.
+        return match rivet_core::install::uninstall_elevated(&record) {
+            Ok(_) => 0,
+            Err(e) => app::exit_code(e.kind),
+        };
+    }
     if !argv.iter().any(|a| a == "--from-temp") {
         // Ask once (the user started this), then hand over to a temp copy
         // that can delete this one.
@@ -170,6 +178,27 @@ fn uninstall(argv: &[String]) -> i32 {
                 return app::exit_code(e.kind);
             }
         }
+    }
+    if rivet_core::install::needs_elevation(&record) {
+        let r = rivet_core::install::uninstall_as_admin(&record, None);
+        if argv.iter().any(|a| a == "--from-temp") {
+            rivet_core::install::delete_self_later();
+        }
+        let msg = match &r {
+            Ok(0) => None,
+            Ok(code) => Some(format!("The uninstall with administrator rights failed (exit code {code}).")),
+            Err(e) => Some(e.to_string()),
+        };
+        if !quiet {
+            match &msg {
+                None => message("The program was uninstalled.", MB_OK | MB_ICONINFORMATION),
+                Some(m) => message(m, MB_OK | MB_ICONWARNING),
+            };
+        }
+        return match r {
+            Ok(c) => c as i32,
+            Err(e) => app::exit_code(e.kind),
+        };
     }
     let r = rivet_core::install::uninstall(&record);
     if argv.iter().any(|a| a == "--from-temp") {

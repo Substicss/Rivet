@@ -30,7 +30,7 @@ pub fn list_file(archive: &Path) -> Result<Vec<EntryInfo>> {
     let open_err = |e| Error::disk(format!("Couldn't open {}", archive.display()), e);
     let f = std::fs::File::open(archive).map_err(open_err)?;
     let total = f.metadata().map_err(open_err)?.len();
-    let mut head = [0u8; 512];
+    let mut head = vec![0u8; super::iso::SNIFF_LEN];
     let n = super::read_at(&f, &mut head, 0).unwrap_or(0);
     let mut ra = |off: u64, len: usize| {
         let mut v = vec![0u8; len];
@@ -46,6 +46,10 @@ pub fn list_file(archive: &Path) -> Result<Vec<EntryInfo>> {
         if fmt == Format::Zip {
             return Err(super::damaged("couldn't read the zip's central directory"));
         }
+    }
+    if fmt == Format::Iso {
+        let mut f = f;
+        return super::iso::list(&mut f);
     }
     if fmt == Format::SevenZ {
         let ar = sevenz_rust2::ArchiveReader::new(

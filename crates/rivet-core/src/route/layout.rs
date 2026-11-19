@@ -13,16 +13,76 @@ pub struct EntryInfo {
     pub dir: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct VolumeUse {
     pub root: PathBuf,
     pub bytes: u64,
     pub free: Option<u64>,
+    /// The drive's file system ("NTFS", "FAT32"...; empty if unknown).
+    pub fs: String,
+    /// The biggest file routed here: (archive path, size).
+    pub largest: (String, u64),
 }
 
 impl VolumeUse {
+    /// Room for everything, and no file too big for the file system.
     pub fn fits(&self) -> bool {
-        self.free.is_none_or(|f| f >= self.bytes)
+        self.problem().is_none()
+    }
+
+    /// A file bigger than the file system allows (FAT32: 4 GB).
+    pub fn too_big(&self) -> bool {
+        let v = rivet_platform::storage::Volume {
+            fs: self.fs.clone(),
+            ..Default::default()
+        };
+        v.max_file_size().is_some_and(|m| self.largest.1 > m)
+    }
+
+    /// What's wrong with this drive for this install, in a few words.
+    pub fn problem(&self) -> Option<String> {
+        if self.too_big() {
+            Some(format!(
+                "{} CAN'T HOLD {} ({}; {} allows up to 4 GB per file)",
+                self.fs,
+                self.largest.0.rsplit('/').next().unwrap_or(&self.largest.0),
+                crate::download::human(self.largest.1),
+                self.fs
+            ))
+        } else if self.free.is_some_and(|f| f < self.bytes) {
+            Some("NOT ENOUGH SPACE".into())
+        } else {
+            None
+        }
+    }
+
+    /// The error that stops a job that doesn't fit, or None.
+    pub fn error(&self, what: &str) -> Option<crate::Error> {
+        use crate::download::human;
+        if self.too_big() {
+            return Some(crate::Error::new(
+                crate::ErrorKind::Disk,
+                format!(
+                    "{} is {}, which can't hold files over 4 GB, and {} is {}. Route it to an NTFS or exFAT drive",
+                    self.root.display(),
+                    self.fs,
+                    self.largest.0,
+                    human(self.largest.1)
+                ),
+            ));
+        }
+        let free = self.free?;
+        (free < self.bytes).then(|| {
+            crate::Error::new(
+                crate::ErrorKind::DiskFull,
+                format!(
+                    "Not enough space on {}: {what} puts {} there, only {} free. Free some space or route files elsewhere",
+                    self.root.display(),
+                    human(self.bytes),
+                    human(free)
+                ),
+            )
+        })
     }
 }
 
@@ -65,16 +125,23 @@ pub fn volumes<'e>(
             .or_insert_with(|| rivet_platform::fs::volume_root(&root))
             .clone();
         match per.iter_mut().find(|v| v.root == vol) {
-            Some(v) => v.bytes += size,
+            Some(v) => {
+                v.bytes += size;
+                if size > v.largest.1 {
+                    v.largest = (path.to_string(), size);
+                }
+            }
             None => per.push(VolumeUse {
                 root: vol,
                 bytes: size,
-                free: None,
+                largest: (path.to_string(), size),
+                ..Default::default()
             }),
         }
     }
     for v in &mut per {
         v.free = rivet_platform::storage::free_space(&v.root).ok();
+        v.fs = rivet_platform::storage::volume_info(&v.root).fs;
     }
     per
 }
@@ -146,6 +213,32 @@ pub fn layout(router: &Router, entries: &[EntryInfo]) -> Layout {
 mod tests {
     use super::*;
     use crate::route::{Rule, glob::parse_list};
+
+    #[test]
+    fn fat32_refuses_files_over_4_gb() {
+        let v = VolumeUse {
+            root: PathBuf::from("F:\\"),
+            bytes: 5 << 30,
+            free: Some(100 << 30),
+            fs: "FAT32".into(),
+            largest: ("data/install.wim".into(), 5 << 30),
+        };
+        assert!(v.too_big() && !v.fits());
+        assert!(v.problem().unwrap().contains("install.wim"), "{:?}", v.problem());
+        let e = v.error("this install").unwrap();
+        assert!(e.message.contains("can't hold files over 4 GB"), "{}", e.message);
+        let ntfs = VolumeUse {
+            fs: "NTFS".into(),
+            ..v.clone()
+        };
+        assert!(ntfs.fits() && ntfs.error("x").is_none());
+        let full = VolumeUse {
+            free: Some(1 << 30),
+            ..ntfs
+        };
+        assert_eq!(full.problem().as_deref(), Some("NOT ENOUGH SPACE"));
+        assert_eq!(full.error("x").unwrap().kind, crate::ErrorKind::DiskFull);
+    }
 
     #[test]
     fn summarises_targets_and_skips() {

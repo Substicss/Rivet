@@ -1082,9 +1082,21 @@ fn finish<'a>(
         }
     }
 
-    // ---- Free space -------------------------------------------------------
+    // ---- Free space and file-size limits -------------------------------------
     let part_len = fs::metadata(&ppath).map(|m| m.len()).unwrap_or(0);
     if let Some(total) = acc.total {
+        let vol = rivet_platform::storage::volume_info(dest);
+        if vol.max_file_size().is_some_and(|m| total > m) {
+            return Err(Error::new(
+                ErrorKind::Disk,
+                format!(
+                    "{} is on a {} drive, which can't hold files over 4 GB, and this file is {}. Choose a folder on an NTFS or exFAT drive",
+                    dest.display(),
+                    vol.fs,
+                    human(total)
+                ),
+            ));
+        }
         let needed = total.saturating_sub(if done.is_empty() { 0 } else { part_len });
         if let Ok(free) = rivet_platform::storage::free_space(dest)
             && free < needed
@@ -1416,6 +1428,10 @@ fn finish<'a>(
                 final_path.display()
             ),
         ));
+    }
+    if rivet_platform::storage::is_elevated() {
+        // Undo a lock-down from skipping the zero-fill (harmless otherwise).
+        let _ = rivet_platform::storage::restore_inherited_access(&ppath);
     }
     fs::rename(&ppath, &final_path).map_err(|e| {
         Error::disk(
@@ -2003,6 +2019,9 @@ fn download_streaming(job: Job<'_>, created_dest: bool, started: Instant) -> Res
     }
 }
 
+/// Part files this big (and up) skip Windows' zero-filling when elevated.
+const SKIP_ZERO_FILL_MIN: u64 = 256 << 20;
+
 fn open_part(path: &Path, resuming: bool, total: Option<u64>) -> io::Result<File> {
     let mut oo = OpenOptions::new();
     oo.read(true).write(true).create(true);
@@ -2021,6 +2040,12 @@ fn open_part(path: &Path, resuming: bool, total: Option<u64>) -> io::Result<File
         // Allocates the clusters now: fails early if the disk is full and
         // keeps the file contiguous.
         f.set_len(t)?;
+        // Elevated: parallel segments write far ahead; skip zero-filling
+        // the gaps. Safe because the resume log tracks every written range
+        // and the file isn't finished until all of them are covered.
+        if t >= SKIP_ZERO_FILL_MIN {
+            rivet_platform::storage::skip_zero_fill(path, &f, t);
+        }
     }
     Ok(f)
 }

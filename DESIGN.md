@@ -460,7 +460,7 @@ Known limits and trade-offs:
 * zlib-rs is used for all deflate, including small zip entries. libdeflate
   (whole-buffer) is a possible later speed-up for small entries; it isn't
   needed to keep up with the network today.
-* Not supported yet: ISO/UDF (moved to (h)), bzip2, lzma-in-zip,
+* Not supported yet: bzip2, lzma-in-zip (ISO/UDF came in (h), part 4),
   encrypted archives, GNU sparse tar entries. Symlinks and hard links are
   skipped with a warning.
 * Extracted files aren't fsynced individually, per the spec. After a power
@@ -954,6 +954,94 @@ Known limits:
 * While paused, the server may still fill the socket buffers (a few MB);
   nothing is read or written until resume.
 * The busy-disk rule watches the destination volume only.
+
+## 5h, part 4: administrator rights, disc images, Defender, storage (built)
+
+* **Elevated helper** (`rivet-core/src/helper.rs`, `rivet-platform/src/elevate.rs`),
+  as approved in 0.4:
+  - Used only when a destination (or a route target) can't be written by
+    this user, probed by creating and deleting a file, or for the opt-in
+    Defender exclusion. Never at start, and not when already elevated.
+  - The job is the rivet-cli command line for it (`job_args`: the parsed
+    job turned back into options, so the CLI and the app share one path).
+    The parent writes it to `%LOCALAPPDATA%\Rivet\jobs`, then starts
+    `rivet-cli --worker <file> <sha256>` through `ShellExecuteEx("runas")`
+    with no window. The helper reads the file once, checks the hash, parses
+    it, and checks every option against an allowlist (`check_args`).
+    Nothing that runs a command or reads another file is accepted: `--run`
+    (refused up front: "Rivet won't run a command with administrator
+    rights"), `--preset` and `--queue` (the parent passes their contents as
+    options), `--uninstall`, `--then`. Exact picks and limits travel as
+    `--skip` and `--limits` (numbers only).
+  - Two one-way pipes (a blocked read on a synchronous two-way pipe holds
+    up writes), named `rivet-<128 random bits>`, with a DACL for the current
+    user's SID only, `PIPE_REJECT_REMOTE_CLIENTS` and
+    `FILE_FLAG_FIRST_PIPE_INSTANCE` (a squatter makes the helper refuse).
+    The helper checks the client's process ID against the parent named in
+    the job; the parent checks the server's against the process it started.
+    If nobody connects within a minute, the helper exits.
+  - Helper -> parent: progress snapshots (counters, stage, the byte map as
+    fractions, and the helper's own speeds, CPU, RAM and auto-rule state),
+    output text (its stdout and stderr, redirected), and the exit code.
+    Parent -> helper: stop, cancel, numeric limits. An unknown message
+    stops the job. If the parent goes away, the job stops and keeps its
+    progress.
+  - Post-install steps run in the helper (shortcuts, PATH and the
+    uninstall entry are per user, and the elevated token is the same
+    user). The app's queue, presets and auto rules work as before; the app
+    shows the helper's progress and result.
+  - Uninstalling such an install needs administrator rights too: the
+    uninstaller asks (UAC) and runs again with `--elevated`, which only
+    accepts a record at `<install>\.rivet\install.txt` under Program
+    Files or Windows (where only administrators can write it), and only
+    removes files inside that install folder.
+* **Disc images** (`extract/iso.rs`): ISO 9660 with Joliet, and UDF 1.02
+  to 2.60 including the 2.50+ metadata partition. UDF wins when present
+  (Windows install images keep files over 4 GB only there). Local images
+  are read in any order and unpicked files aren't read. Downloads are read
+  front to back: the bytes read while parsing the index are kept (up to
+  64 MiB), then files are extracted in disc order, so nothing is stored
+  first. An image laid out otherwise gets a clear error suggesting
+  `--keep-archive`. Tags are checksummed; depth, entry count, folder size
+  and allocation chains are capped; folders are visited once. Tested with
+  images made by Windows' own IMAPI2 in each flavour, locally and streamed.
+  `.iso` counts as an archive (extracted by default; `--no-extract` keeps
+  the image).
+* **Defender** (`rivet-platform/src/defender.rs`): real-time scanning is
+  detected from the WinDefend service and the policy/passive-mode
+  registry values (no admin needed). Installs of 1000+ files get a note.
+  The opt-in exclusion (`--defender-exclusion`, or More in the app) runs in
+  the helper: the folder (which must be the job's own destination, never a
+  drive root) is written to a marker file first, excluded with
+  `Add-MpPreference` (system PowerShell, path passed literally), and
+  removed after the job. A marker left by a crash is reported at the next
+  start, and `--remove-defender-exclusions` (or More) removes it.
+* **Storage-aware writing**: the drive type (`IOCTL_STORAGE_QUERY_PROPERTY`
+  seek penalty), sector size and file system of each destination.
+  - Files of 256 MiB and up on SSDs are written unbuffered
+    (`FILE_FLAG_NO_BUFFERING`), so a big install doesn't push other
+    programs' data out of the file cache. Every chunk but a file's last is
+    a full, aligned 256 KiB buffer; the last is zero-padded to the sector
+    size and the file trimmed at close.
+  - On a spinning disk, at most 2 writers (closes still overlap antivirus
+    scans).
+  - Elevated: big part files skip Windows' zero-filling of gaps
+    (`SetFileValidData`), which parallel segments writing far ahead would
+    otherwise trigger. The resume log tracks every written range, and the
+    file is locked to its owner, SYSTEM and administrators until it's
+    complete, so an interrupted job can't show old disk contents to others.
+  - FAT32 destinations refuse files over 4 GB before anything is written.
+
+Known limits:
+* The UAC prompt itself isn't covered by the automated tests (they start
+  the helper without it); everything after it is.
+* Pausing an elevated job in the app stops it; resuming starts it again
+  (and asks again).
+* The helper's per-file list isn't relayed: the app's file list shows the
+  plan, and the summary comes from the helper.
+* `WRITE_THROUGH` isn't used: section 4 flags it as slower on some consumer
+  NVMe drives, and unbuffered writes already keep the file cache clear. It
+  hasn't been benchmarked here.
 
 ## 6. Build environment
 * Rust stable, `x86_64-pc-windows-msvc` target, with Visual Studio 2022 Build

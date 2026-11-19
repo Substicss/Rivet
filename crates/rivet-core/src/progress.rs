@@ -74,6 +74,9 @@ pub struct Progress {
     pub map: crate::items::ByteMap,
     /// Per-file table, when a UI asked for it ([`Progress::with_items`]).
     pub items: Option<std::sync::Arc<crate::items::Items>>,
+    /// Usage measured by the elevated helper doing the job, if one does
+    /// (its speeds, CPU and RAM, not this process's).
+    pub remote_usage: std::sync::Mutex<Option<crate::limits::Usage>>,
     stage: AtomicU8,
 }
 
@@ -93,6 +96,7 @@ impl Default for Progress {
             uploaded: AtomicU64::new(0),
             map: Default::default(),
             items: None,
+            remote_usage: Default::default(),
             stage: AtomicU8::new(0),
         }
     }

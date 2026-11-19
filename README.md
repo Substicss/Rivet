@@ -7,7 +7,7 @@ with no temporary archive. It resumes after crashes and reboots and verifies
 everything as it goes. There is no browser engine and no runtime, just two
 small static executables.
 
-> **Status: milestone (h), part 3 of 4.** HTTP(S) downloads with resume,
+> **Status: milestone (h) complete.** HTTP(S) downloads with resume,
 > parallel segments and mirrors; streaming extraction of zip, tar,
 > tar.gz/xz/zst, .gz/.xz/.zst and 7z; routing rules and a component picker;
 > resource limits and profiles; torrents and magnet links with file
@@ -15,14 +15,17 @@ small static executables.
 > queue, sleep/shut down when done, post-install (uninstall entry,
 > shortcuts, PATH, portable mode), and automatic rules (pause or slow down
 > for games, battery, metered networks or a busy PC; schedules; a system CPU
-> target). The admin helper follows (see [DESIGN.md](DESIGN.md)).
+> target), installing into folders that need administrator rights (an
+> elevated helper, asked for only then), disc images (ISO 9660 / Joliet /
+> UDF), Defender awareness with an opt-in temporary exclusion, and
+> storage-aware writing. See [DESIGN.md](DESIGN.md).
 
 ## Executables
 
 | file | what | lite build | full build |
 |---|---|---|---|
-| `rivet.exe` | the app (GUI) | about 2.0 MiB | about 5.5 MiB |
-| `rivet-cli.exe` | console / silent / scripted use | about 1.9 MiB | about 5.3 MiB |
+| `rivet.exe` | the app (GUI) | about 2.2 MiB | about 5.7 MiB |
+| `rivet-cli.exe` | console / silent / scripted use | about 2.1 MiB | about 5.5 MiB |
 
 The **lite** build does HTTP(S) and archives. The **full** build adds
 BitTorrent and magnet links (through [librqbit](https://github.com/ikatson/rqbit)).
@@ -179,6 +182,27 @@ The progress line says what a rule is doing (`auto: paused: on battery`).
 In the app the rules are at the bottom of the **Limits** panel, and the
 status line shows "Paused: on battery (resumes by itself)". Presets save
 them. Your own limits stay as you set them; the rules work on top of them.
+
+## Administrator rights, Defender, disc images
+
+* **Protected folders** (e.g. `C:\Program Files\App`): Rivet never runs as
+  administrator by itself. When a destination needs it, Windows asks (UAC)
+  as the job starts, and a helper runs only that job, with no window. You
+  see its progress and output as usual. It won't run a command (`--run`) with
+  administrator rights. Uninstalling such an install asks again.
+* **Microsoft Defender** scans every file an install creates, which
+  dominates installs with many small files. Rivet says so for big installs.
+  `--defender-exclusion` (More in the app) turns scanning off for the
+  destination during that install only: Windows asks for administrator
+  rights, and the exclusion is removed afterwards. If Rivet is stopped
+  hard in between, it tells you next time;
+  `rivet-cli --remove-defender-exclusions` removes it.
+* **Disc images** (`.iso`): ISO 9660, Joliet and UDF (including Windows
+  install images with files over 4 GB). Extracted like any archive, also
+  while downloading. `--no-extract` keeps the `.iso` file.
+* **Big files** (256 MB and up) on SSDs are written around the Windows file
+  cache, so a large install doesn't slow other programs down. A FAT32 drive
+  is refused up front for files over 4 GB.
 
 ## Usage (rivet-cli)
 
@@ -410,7 +434,7 @@ speed.
 cargo test --workspace
 ```
 
-This runs 233 tests (251 with
+This runs 256 tests (274 with
 `--features rivet-cli/torrent,rivet-core/torrent,rivet-gui/torrent` for the
 full build), most against a local HTTP server that can drop
 connections, stall, throttle each connection, limit concurrent connections,
@@ -466,6 +490,16 @@ redirect, return error statuses, and swap the file mid-download. Areas covered:
   CPU target holding measured CPU use to what is left, debouncing, schedule
   parsing and matching past midnight, and the real Windows readings
   (fullscreen, battery, metered, CPU and disk counters)
+* the elevated helper, started without the UAC prompt but otherwise for
+  real (job file, hash, pipes, process checks): downloads, archives with
+  picks and routes, exit codes, from the CLI and the app; refusing `--run`,
+  other options and tampered job files; pipe squatting; the protocol and
+  the elevated-uninstall rules
+* disc images built by Windows' own IMAPI2 (ISO 9660, Joliet, UDF 1.02,
+  2.01 and 2.50), extracted locally and streamed, with picks, verify, and
+  cut-short or corrupted images
+* unbuffered writing of big files (padded last chunk, trimmed), drive and
+  file-system detection, FAT32's 4 GB limit, and Defender detection
 
 **Smart App Control:** with SAC on, Windows blocks the unsigned executables
 Cargo produces (build scripts and test binaries) with "os error 4551". Build on

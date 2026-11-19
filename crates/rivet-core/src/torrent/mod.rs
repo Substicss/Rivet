@@ -14,7 +14,7 @@ mod bridge;
 mod storage;
 
 use crate::control::{Control, StopReason};
-use crate::download::{DownloadSpec, Overwrite, PART_SUFFIX, STATE_DIR, human, stopped_error};
+use crate::download::{DownloadSpec, Overwrite, PART_SUFFIX, STATE_DIR, stopped_error};
 use crate::error::{Error, ErrorKind, Result};
 use crate::extract::{self, ExtractOptions, ExtractReport};
 use crate::limits::Limits;
@@ -676,16 +676,8 @@ impl Torrent {
         ));
 
         for v in plan.volumes() {
-            if !v.fits() {
-                return Err(Error::new(
-                    ErrorKind::DiskFull,
-                    format!(
-                        "Not enough space on {}: this torrent puts {} there, only {} free. Free some space or route files elsewhere",
-                        v.root.display(),
-                        human(v.bytes),
-                        human(v.free.unwrap_or(0))
-                    ),
-                ));
+            if let Some(e) = v.error("this torrent") {
+                return Err(e);
             }
         }
 

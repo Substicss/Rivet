@@ -8,9 +8,16 @@
 //! Replacements are written to `<name>.rivet-new` and renamed over the
 //! original only when the whole job succeeds, so a failed or cancelled job
 //! leaves existing files untouched.
+//!
+//! Storage-aware writing: big files (256 MiB and up) on SSDs are written
+//! unbuffered (`FILE_FLAG_NO_BUFFERING`), so a large install doesn't push
+//! other programs' data out of the OS file cache. Every chunk but a file's
+//! last is a full, aligned buffer; the last is zero-padded to the sector
+//! size and the file trimmed to its real length at close. On a spinning
+//! disk, fewer writers run, so writes stay mostly sequential.
 
 use crate::control::Control;
-use crate::download::{Overwrite, STATE_DIR, human};
+use crate::download::{Overwrite, STATE_DIR};
 use crate::error::{Error, ErrorKind, Result};
 use crate::items::{ItemStage, Items};
 use crate::pool::{AlignedBuf, BufferPool};
@@ -28,6 +35,10 @@ use std::time::SystemTime;
 
 const CHUNK: usize = 256 * 1024;
 const PREALLOC_MIN: u64 = 1 << 20;
+/// Files this big (and up) are written unbuffered on SSDs.
+pub const UNBUFFERED_MIN: u64 = 256 << 20;
+/// Writers on a spinning disk (closes still overlap antivirus scans).
+const HDD_WRITERS: usize = 2;
 pub const NEW_SUFFIX: &str = ".rivet-new";
 
 enum WMsg {
@@ -56,6 +67,9 @@ struct Shared {
     stop: Control,
     /// Per-file table for UIs (stage Done once the file is closed).
     items: Option<Arc<Items>>,
+    /// Files at least this big are written unbuffered on SSDs.
+    unbuffered_min: u64,
+    unbuffered: std::sync::atomic::AtomicU64,
 }
 
 /// Comparing an existing file with the archive (verify / repair).
@@ -111,6 +125,8 @@ pub struct SinkStats {
     pub created_dirs: Vec<PathBuf>,
     /// Non-fatal problems (e.g. a junction that couldn't be created).
     pub warnings: Vec<String>,
+    /// Big files written around the OS file cache.
+    pub unbuffered: u64,
 }
 
 fn read_exact_at(f: &File, mut buf: &mut [u8], mut off: u64) -> io::Result<()> {
@@ -192,9 +208,12 @@ impl<'a> OutputSink<'a> {
         control: &'a Control,
         progress: &'a Progress,
     ) -> Result<Self> {
-        let writers = writers.clamp(1, 16);
         let root = router.dest.clone();
         let root = root.as_path();
+        let mut writers = writers.clamp(1, 16);
+        if rivet_platform::storage::volume_info(root).seek_penalty == Some(true) {
+            writers = writers.min(HDD_WRITERS);
+        }
         let created_root = !root.exists();
         fs::create_dir_all(root).map_err(|e| {
             Error::disk(format!("Couldn't create destination {}", root.display()), e)
@@ -259,6 +278,12 @@ impl<'a> OutputSink<'a> {
             log: Mutex::new(log),
             stop: Control::new(),
             items: progress.items.clone(),
+            // Tests lower the size to exercise this path with small files.
+            unbuffered_min: std::env::var("RIVET_UNBUFFERED_MIN")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(UNBUFFERED_MIN),
+            unbuffered: Default::default(),
         });
         let pool = BufferPool::new(CHUNK, writers * 4 + 4);
         let mut txs = Vec::new();
@@ -812,6 +837,7 @@ impl<'a> OutputSink<'a> {
         for h in self.handles.drain(..) {
             let _ = h.join();
         }
+        self.stats.unbuffered = self.shared.unbuffered.load(Relaxed);
     }
 
     /// Wait until every queued write has reached the OS and report any
@@ -915,18 +941,8 @@ impl<'a> OutputSink<'a> {
     /// to it? `entries`: (archive path, size) of every file.
     pub fn check_space<'e>(&self, entries: impl Iterator<Item = (&'e str, u64)>) -> Result<()> {
         for v in crate::route::layout::volumes(&self.router, entries) {
-            if let Some(free) = v.free
-                && free < v.bytes
-            {
-                return Err(Error::new(
-                    ErrorKind::DiskFull,
-                    format!(
-                        "Not enough space on {}: this install puts {} there, only {} free. Free some space or route files elsewhere",
-                        v.root.display(),
-                        human(v.bytes),
-                        human(free)
-                    ),
-                ));
+            if let Some(e) = v.error("this install") {
+                return Err(e);
             }
         }
         Ok(())
@@ -985,8 +1001,14 @@ fn writer(
         path: PathBuf,
         prealloc: Option<u64>,
         written: u64,
+        /// Sector size when written unbuffered.
+        sector: Option<usize>,
+        /// An unbuffered file got its padded last chunk.
+        tail: bool,
     }
     let mut open: HashMap<u64, Open> = HashMap::new();
+    // Volume facts per drive root, looked up once per big file's drive.
+    let mut volumes: HashMap<PathBuf, rivet_platform::storage::Volume> = HashMap::new();
     let mut failed: HashSet<u64> = HashSet::new();
     let fail = |path: &Path, e: io::Error| {
         let mut g = shared.err.lock().unwrap();
@@ -997,10 +1019,26 @@ fn writer(
     for m in rx {
         match m {
             WMsg::Open { id, path, prealloc } => {
-                let r = OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
+                let sector = prealloc.filter(|&n| n >= shared.unbuffered_min).and_then(|_| {
+                    let root = rivet_platform::fs::volume_root(&path);
+                    let v = volumes
+                        .entry(root.clone())
+                        .or_insert_with(|| rivet_platform::storage::volume_info(&root));
+                    let s = v.sector as usize;
+                    // Pool buffers are 4 KiB aligned and CHUNK long.
+                    (v.seek_penalty == Some(false)
+                        && s.is_power_of_two()
+                        && s <= crate::pool::ALIGN)
+                        .then_some(s)
+                });
+                let mut oo = OpenOptions::new();
+                oo.write(true).create(true).truncate(true);
+                #[cfg(windows)]
+                if sector.is_some() {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    oo.custom_flags(rivet_platform::storage::UNBUFFERED_FLAGS);
+                }
+                let r = oo
                     .open(&path)
                     .and_then(|f| {
                         if limits.io_low.load(Relaxed) {
@@ -1020,6 +1058,8 @@ fn writer(
                                 path,
                                 prealloc,
                                 written: 0,
+                                sector,
+                                tail: false,
                             },
                         );
                     }
@@ -1029,10 +1069,32 @@ fn writer(
                     }
                 }
             }
-            WMsg::Data { id, buf, len } => {
+            WMsg::Data { id, mut buf, len } => {
                 if let Some(o) = open.get_mut(&id) {
                     limits.disk.take(len as u64, &shared.stop);
-                    match o.f.write_all(&buf[..len]) {
+                    let r = (|| {
+                        if o.sector.is_some() && o.tail {
+                            // More data after a padded chunk (not expected):
+                            // carry on through a normal handle.
+                            use std::io::{Seek, SeekFrom};
+                            let mut f = OpenOptions::new().write(true).open(&o.path)?;
+                            f.seek(SeekFrom::Start(o.written))?;
+                            o.f = f;
+                            o.sector = None;
+                        }
+                        match o.sector {
+                            Some(s) if !len.is_multiple_of(s) => {
+                                // The last chunk: pad to the sector size;
+                                // the file is trimmed at close.
+                                let padded = len.next_multiple_of(s);
+                                buf[len..padded].fill(0);
+                                o.tail = true;
+                                o.f.write_all(&buf[..padded])
+                            }
+                            _ => o.f.write_all(&buf[..len]),
+                        }
+                    })();
+                    match r {
                         Ok(()) => o.written += len as u64,
                         Err(e) => {
                             let o = open.remove(&id).unwrap();
@@ -1051,7 +1113,7 @@ fn writer(
             } => {
                 if let Some(o) = open.remove(&id) {
                     let r = (|| {
-                        if o.prealloc.is_some_and(|p| p != o.written) {
+                        if o.prealloc.is_some_and(|p| p != o.written) || o.tail {
                             o.f.set_len(o.written)?;
                         }
                         if let Some(t) = mtime {
@@ -1062,6 +1124,9 @@ fn writer(
                     drop(o.f); // CloseHandle: where AV scanning happens
                     match r {
                         Ok(()) => {
+                            if o.sector.is_some() {
+                                shared.unbuffered.fetch_add(1, Relaxed);
+                            }
                             if let Some(l) = shared.log.lock().unwrap().as_mut() {
                                 let _ = l.write_all(log_line.as_bytes());
                             }

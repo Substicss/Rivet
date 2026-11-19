@@ -4,10 +4,12 @@
 //! downloaded.
 //!
 //! Formats: zip (stored / deflate / zstd / xz entries), tar, tar.gz, tar.xz,
-//! tar.zst, and single .gz / .xz / .zst files. 7z needs random access and is
-//! handled separately.
+//! tar.zst, single .gz / .xz / .zst files, and disc images (.iso, read
+//! front to back too: see [`iso`]). 7z needs random access and is handled
+//! separately.
 
 pub mod cp437;
+pub mod iso;
 pub mod list;
 pub mod out;
 pub mod path;
@@ -38,6 +40,8 @@ pub enum Format {
     Xz,
     Zstd,
     SevenZ,
+    /// A disc image (ISO 9660 / UDF). Needs [`iso::SNIFF_LEN`] bytes to tell.
+    Iso,
     /// Not an archive: saved as one file.
     Raw,
 }
@@ -56,6 +60,8 @@ pub fn sniff(head: &[u8]) -> Format {
         Format::SevenZ
     } else if head.len() >= 263 && &head[257..262] == b"ustar" {
         Format::Tar
+    } else if iso::is_iso(head) {
+        Format::Iso
     } else {
         Format::Raw
     }
@@ -409,7 +415,12 @@ fn run(
     let head = if cd.is_some() {
         Vec::new()
     } else {
-        take_head(input, 512).map_err(io_err)?
+        let mut h = take_head(input, 512).map_err(io_err)?;
+        if h.len() == 512 && sniff(&h) == Format::Raw {
+            // A disc image is only recognisable 32 KiB in.
+            h.extend(take_head(input, iso::SNIFF_LEN - 512).map_err(io_err)?);
+        }
+        h
     };
     let format = if cd.is_some() {
         Format::Zip
@@ -455,6 +466,7 @@ fn run(
                 "7z archives can't be extracted from a stream (their index is at the end); use --keep-archive",
             ));
         }
+        Format::Iso => iso::extract_stream(&mut c, Vec::new(), sink, warn)?,
         Format::Raw => {
             single_file(&mut c, name_hint, sink)?;
             "file".to_string()
@@ -581,7 +593,7 @@ pub fn extract_file(
     let open_err = |e| Error::disk(format!("Couldn't open {}", archive.display()), e);
     let f = std::fs::File::open(archive).map_err(open_err)?;
     let total = f.metadata().map_err(open_err)?.len();
-    let mut head = [0u8; 8];
+    let mut head = vec![0u8; iso::SNIFF_LEN];
     let n = read_at(&f, &mut head, 0).unwrap_or(0);
     let name = archive
         .file_name()
@@ -598,6 +610,9 @@ pub fn extract_file(
             .total
             .store(total, std::sync::atomic::Ordering::Relaxed);
         return sevenz::extract_7z(archive, dest, opts, progress, control);
+    }
+    if sniff(&head[..n]) == Format::Iso {
+        return iso::extract_file(archive, dest, opts, progress, control);
     }
     let cd = match sniff(&head[..n]) {
         Format::Zip => Some(read_central_directory(total, &mut ra).map_err(|m| damaged(&m))?),

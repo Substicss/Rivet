@@ -949,3 +949,129 @@ fn an_automatic_rule_pauses_a_torrent() {
     assert!(out.contains("auto: paused: metered connection"), "{out}");
     assert!(read_eq(&dest.join("payload.bin"), &content));
 }
+
+#[test]
+fn big_files_are_written_unbuffered_on_ssd() {
+    use std::io::Write;
+    let dir = tmpdir("unbuffered");
+    std::fs::create_dir_all(&*dir).unwrap();
+    let zip_path = dir.join("big.zip");
+    // Odd sizes: the last chunk must be padded, then trimmed.
+    let big: Vec<u8> = (0..3_000_001u32).map(|i| (i * 7 + i / 4093) as u8).collect();
+    let exact: Vec<u8> = (0..(2u32 << 20)).map(|i| (i % 251) as u8).collect();
+    {
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        w.start_file("data/big.bin", stored).unwrap();
+        w.write_all(&big).unwrap();
+        w.start_file("data/exact.bin", stored).unwrap();
+        w.write_all(&exact).unwrap();
+        w.start_file("small.txt", stored).unwrap();
+        w.write_all(b"small").unwrap();
+        w.finish().unwrap();
+    }
+    let dest = dir.join("out");
+    let o = Command::new(EXE)
+        .args([d(&zip_path), "--dest", d(&dest)])
+        .env("RIVET_UNBUFFERED_MIN", "1048576")
+        .output()
+        .unwrap();
+    let out = text(&o);
+    assert!(o.status.success(), "{out}");
+    assert_eq!(std::fs::read(dest.join("data/big.bin")).unwrap(), big);
+    assert_eq!(std::fs::read(dest.join("data/exact.bin")).unwrap(), exact);
+    assert_eq!(std::fs::read(dest.join("small.txt")).unwrap(), b"small");
+    if rivet_platform::storage::volume_info(&dir).seek_penalty == Some(false) {
+        assert!(out.contains("2 big files written around the file cache"), "{out}");
+    }
+}
+
+/// rivet-cli as the user would run it, but with the elevated helper started
+/// without UAC (everything else is the real path: job file, hash, pipes,
+/// process checks, progress and output relayed back).
+fn via_helper(args: &[&str], jobs: &Path) -> Output {
+    Command::new(EXE)
+        .args(args)
+        .env("RIVET_FORCE_HELPER", "1")
+        .env("RIVET_ELEVATE_NO_UAC", "1")
+        .env("RIVET_JOBS_DIR", jobs)
+        .output()
+        .expect("run rivet-cli")
+}
+
+#[test]
+fn the_helper_runs_the_job_and_reports_back() {
+    use std::io::Write;
+    let dir = tmpdir("helper");
+    std::fs::create_dir_all(&*dir).unwrap();
+    let jobs = dir.join("jobs");
+    // A download...
+    let content = Content::Generated {
+        len: 3_000_000,
+        seed: 21,
+    };
+    let (_srv, url) = server(content.clone());
+    let dest = dir.join("dl");
+    let o = via_helper(&[&url, "--dest", d(&dest), "--limit-down", "50M"], &jobs);
+    let out = text(&o);
+    assert!(o.status.success(), "{out}");
+    assert!(out.contains("needs administrator rights"), "{out}");
+    assert!(read_eq(&dest.join("file.bin"), &content), "{out}");
+    // ...and an archive with picks, a route and a shortcut-free install.
+    let zip_path = dir.join("app.zip");
+    {
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+        for (n, b) in [("bin/app.exe", &b"exe"[..]), ("docs/readme.txt", b"doc"), ("data/x.pak", b"pak")] {
+            w.start_file(n, zip::write::SimpleFileOptions::default()).unwrap();
+            w.write_all(b).unwrap();
+        }
+        w.finish().unwrap();
+    }
+    let inst = dir.join("inst");
+    let o = via_helper(
+        &[
+            d(&zip_path),
+            "--dest",
+            d(&inst),
+            "--exclude",
+            "docs/**",
+            "--route",
+            &format!("*.pak -> {}", d(&dir.join("paks"))),
+        ],
+        &jobs,
+    );
+    let out = text(&o);
+    assert!(o.status.success(), "{out}");
+    assert!(out.contains("Extracted 2 files"), "{out}");
+    assert_eq!(std::fs::read(inst.join("bin/app.exe")).unwrap(), b"exe");
+    assert!(!inst.join("docs").exists());
+    assert_eq!(std::fs::read(dir.join("paks/data/x.pak")).unwrap(), b"pak");
+    // Failures come back with their exit code; the job file is gone.
+    let o = via_helper(&["https://127.0.0.1:1/x.zip", "--dest", d(&inst), "--retries", "0", "--connect-timeout", "1"], &jobs);
+    assert_eq!(o.status.code(), Some(3), "{}", text(&o));
+    assert_eq!(std::fs::read_dir(&jobs).unwrap().count(), 0, "job files left behind");
+}
+
+#[test]
+fn the_helper_refuses_commands_and_tampered_jobs() {
+    let dir = tmpdir("helper-refuse");
+    std::fs::create_dir_all(&*dir).unwrap();
+    let jobs = dir.join("jobs");
+    // Never a command with administrator rights.
+    let o = via_helper(&["x.zip", "--dest", d(&dir), "--run", "calc"], &jobs);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(text(&o).contains("won't run a command"), "{}", text(&o));
+    // A job whose file doesn't match its hash: the helper does nothing.
+    std::fs::create_dir_all(&jobs).unwrap();
+    let job = jobs.join("j.job");
+    std::fs::write(&job, "rivet-job 1\nparent 1\npipe rivet-00\narg x\n").unwrap();
+    let t0 = Instant::now();
+    let o = Command::new(EXE)
+        .args(["--worker", d(&job), &"0".repeat(64)])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    assert!(t0.elapsed() < Duration::from_secs(5));
+    assert!(o.stdout.is_empty() && o.stderr.is_empty());
+}

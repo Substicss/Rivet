@@ -486,3 +486,33 @@ fn an_automatic_rule_pauses_the_app_until_it_lets_go() {
     assert_eq!(code, 0);
     assert_eq!(std::fs::read(out.join("big.bin")).unwrap(), body);
 }
+
+#[test]
+fn a_job_runs_through_the_elevated_helper() {
+    // The real helper path (job file, hash, pipes, progress relayed back),
+    // started without UAC.
+    let dir = tmpdir("helper");
+    let zip = dir.join("app.zip");
+    let files = make_zip(&zip, 40);
+    let out = dir.join("out");
+    let c = Command::new(EXE)
+        .args([d(&zip), "--dest", d(&out), "--start", "--exit-when-done"])
+        .env("RIVET_FORCE_HELPER", "1")
+        .env("RIVET_ELEVATE_NO_UAC", "1")
+        .env("RIVET_JOBS_DIR", dir.join("jobs"))
+        .spawn()
+        .expect("start rivet.exe");
+    let mut c = KillOnDrop(c);
+    let t0 = Instant::now();
+    let code = loop {
+        if let Some(s) = c.0.try_wait().unwrap() {
+            break s.code().unwrap_or(-1);
+        }
+        assert!(t0.elapsed() < Duration::from_secs(60), "didn't finish");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(code, 0);
+    for (n, data) in &files {
+        assert_eq!(&std::fs::read(out.join(n)).unwrap(), data, "{n}");
+    }
+}

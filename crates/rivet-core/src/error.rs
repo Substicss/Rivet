@@ -27,6 +27,8 @@ pub enum ErrorKind {
     Cancelled,
     /// The file changed on the server mid-download (different validator/size).
     Changed,
+    /// Anything else (e.g. the elevated helper couldn't be reached).
+    Other,
 }
 
 #[derive(Debug)]

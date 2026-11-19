@@ -2,6 +2,8 @@
 //! here behind small, platform-neutral functions and types, so a Linux backend can
 //! be added without touching `rivet-core`.
 
+pub mod defender;
+pub mod elevate;
 pub mod fs;
 pub mod limits;
 pub mod net;

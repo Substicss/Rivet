@@ -664,6 +664,9 @@ impl Monitor {
     }
 
     pub fn sample(&mut self, l: &Limits, p: &crate::progress::Progress) -> Usage {
+        if let Some(u) = p.remote_usage.lock().unwrap().clone() {
+            return u; // the elevated helper's own measurement
+        }
         let now = Instant::now();
         let dt = (now - self.at).as_secs_f64().max(1e-3);
         let w = Self::waits(l);

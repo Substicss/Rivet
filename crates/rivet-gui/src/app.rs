@@ -183,6 +183,8 @@ pub struct Args {
     pub queue: Vec<String>,
     /// Automatic rules from the command line.
     pub auto: rivet_core::auto::AutoRules,
+    /// `--defender-exclusion`.
+    pub defender: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -340,6 +342,9 @@ pub struct App {
     /// Automatic rules, and the watcher applying them while a job runs.
     auto: RefCell<rivet_core::auto::AutoRules>,
     governor: RefCell<Option<rivet_core::auto::Governor>>,
+    /// Opt-in: exclude the destination from Defender scanning during the
+    /// install (asks for administrator rights; removed afterwards).
+    defender: Cell<bool>,
 }
 
 thread_local! {
@@ -487,8 +492,9 @@ fn downloads_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-const ARCHIVE_EXT: [&str; 14] = [
+const ARCHIVE_EXT: [&str; 15] = [
     ".zip",
+    ".iso",
     ".tar",
     ".tgz",
     ".tar.gz",
@@ -543,6 +549,7 @@ pub fn exit_code(kind: rivet_core::ErrorKind) -> i32 {
         Integrity => 5,
         Exists => 6,
         Interrupted | Cancelled => 130,
+        Other => 1,
     }
 }
 
@@ -794,6 +801,7 @@ impl App {
             peak_rate: Cell::new([0.0; 3]),
             auto: RefCell::new(args.auto.clone()),
             governor: RefCell::new(None),
+            defender: Cell::new(args.defender),
             args,
         }
     }
@@ -894,6 +902,16 @@ impl App {
                 Some("Link from the clipboard. Press Enter to look it up (nothing is contacted until then).".into());
         }
         self.mark("clipboard_ms");
+        let left = rivet_core::helper::pending_exclusions();
+        if let Some(d) = left.first() {
+            *self.message.borrow_mut() = (
+                format!(
+                    "A Defender exclusion from an interrupted install may still be on for {}. More can remove it.",
+                    d.display()
+                ),
+                Tone::Warn,
+            );
+        }
         self.update_controls();
         self.mark("controls_state_ms");
         self.resize_window();
@@ -2406,6 +2424,9 @@ impl App {
                 seed_ratio: t[4].then_some(1.0),
             },
             post: self.current_post(),
+            auto: self.auto.borrow().clone(),
+            defender: self.defender.get(),
+            owner: self.hw.main as isize,
         })
     }
 
@@ -3245,6 +3266,14 @@ impl App {
             };
             AppendMenuW(m, can_check, 3, verify.as_ptr());
             AppendMenuW(m, can_check, 4, repair.as_ptr());
+            AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
+            let defender = wide("Pause &Defender scanning of this folder during the install (asks for administrator rights)");
+            let flags = if self.defender.get() { MF_STRING | MF_CHECKED } else { MF_STRING };
+            AppendMenuW(m, flags, 5, defender.as_ptr());
+            let undo = wide("Remove Defender exclusions left by an interrupted install");
+            if !rivet_core::helper::pending_exclusions().is_empty() {
+                AppendMenuW(m, MF_STRING, 6, undo.as_ptr());
+            }
             let mut r = rect(0, 0, 0, 0);
             GetWindowRect(self.hw.preset, &mut r);
             let c = TrackPopupMenu(
@@ -3264,6 +3293,34 @@ impl App {
             2 => self.load_preset(),
             3 => self.run_check(rivet_core::extract::Check::Verify),
             4 => self.run_check(rivet_core::extract::Check::Repair),
+            5 => {
+                self.defender.set(!self.defender.get());
+                *self.message.borrow_mut() = if self.defender.get() {
+                    (
+                        "Defender won't scan the destination during this install (Windows asks for administrator rights at Start; scanning is back afterwards).".into(),
+                        Tone::Normal,
+                    )
+                } else {
+                    (String::new(), Tone::Normal)
+                };
+                invalidate(self.hw.main, None);
+            }
+            6 => {
+                // Off the UI thread: Windows asks, then PowerShell runs.
+                let owner = self.hw.main as isize;
+                std::thread::spawn(move || {
+                    let _ = rivet_core::helper::run_elevated(
+                        Vec::new(),
+                        None,
+                        rivet_core::helper::pending_exclusions(),
+                        &rivet_core::progress::Progress::default(),
+                        &Control::new(),
+                        &Arc::new(Limits::default()),
+                        &|_, _| {},
+                        Some(owner),
+                    );
+                });
+            }
             _ => {}
         }
     }
@@ -3604,7 +3661,7 @@ fn layout_text(
             v.root.display(),
             human(v.bytes),
             v.free.map(human).unwrap_or("?".into()),
-            if v.fits() { "" } else { "    NOT ENOUGH SPACE" }
+            v.problem().map(|p| format!("    {p}")).unwrap_or_default()
         ));
     }
     for r in router.unlinkable_rules() {

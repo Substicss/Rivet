@@ -432,6 +432,53 @@ pub struct Uninstalled {
 /// are kept and reported. `keep_uninstaller` leaves the uninstaller in place
 /// (it can't delete itself while running; see [`relaunch_from_temp`]).
 pub fn uninstall(record: &Path) -> Result<Uninstalled> {
+    uninstall_inner(record, None)
+}
+
+/// Does removing this install need administrator rights (its record is in
+/// a folder this user can't change)?
+pub fn needs_elevation(record: &Path) -> bool {
+    !rivet_platform::storage::is_elevated()
+        && record
+            .parent()
+            .is_some_and(|d| !rivet_platform::elevate::can_write(d))
+}
+
+/// Uninstall with administrator rights. Stricter than [`uninstall`]: the
+/// record must be `<install>\.rivet\install.txt` in a place only
+/// administrators can change (under Program Files or Windows), so nobody
+/// else can have written it, and only files inside that install folder are
+/// removed.
+pub fn uninstall_elevated(record: &Path) -> Result<Uninstalled> {
+    let refuse = |why: &str| {
+        Error::new(
+            ErrorKind::Usage,
+            format!("Won't uninstall {} with administrator rights: {why}", record.display()),
+        )
+    };
+    let rec = std::path::absolute(record).map_err(|_| refuse("unusable path"))?;
+    let state = rec.parent().ok_or_else(|| refuse("unusable path"))?;
+    let root = state.parent().ok_or_else(|| refuse("unusable path"))?;
+    if rec.file_name().is_none_or(|n| n != RECORD)
+        || state.file_name().is_none_or(|n| n != crate::download::STATE_DIR)
+    {
+        return Err(refuse("not an install record"));
+    }
+    if !crate::route::layout::needs_admin(root) {
+        return Err(refuse("the install isn't in a folder only administrators can change"));
+    }
+    uninstall_inner(&rec, Some(root))
+}
+
+/// Is `p` inside `root` (Windows paths: case doesn't matter)?
+fn inside(p: &Path, root: &Path) -> bool {
+    let low = |x: &Path| x.to_string_lossy().replace('/', "\\").to_lowercase();
+    let (p, r) = (low(p), low(root));
+    let r = r.trim_end_matches('\\');
+    p.starts_with(&format!("{r}\\")) && !p.contains("\\..\\")
+}
+
+fn uninstall_inner(record: &Path, only_inside: Option<&Path>) -> Result<Uninstalled> {
     let text = std::fs::read_to_string(record).map_err(|e| {
         Error::disk(
             format!("Couldn't read the install record {}", record.display()),
@@ -444,6 +491,15 @@ pub fn uninstall(record: &Path) -> Result<Uninstalled> {
         ..Default::default()
     };
     for (p, size, t) in &rec.files {
+        if let Some(root) = only_inside
+            && !inside(p, root)
+        {
+            out.warnings.push(format!(
+                "left {} (outside the install folder; remove it yourself if you want)",
+                p.display()
+            ));
+            continue;
+        }
         match std::fs::metadata(p) {
             Err(_) => out.missing += 1,
             Ok(m) if m.len() != *size || mtime(p) != *t => out.kept.push(p.clone()),
@@ -484,12 +540,33 @@ pub fn uninstall(record: &Path) -> Result<Uninstalled> {
     let _ = std::fs::remove_dir(&state);
     // Folders the install created, deepest first, if now empty.
     let mut dirs = rec.dirs.clone();
+    if let Some(root) = only_inside {
+        dirs.retain(|d| inside(d, root));
+    }
     dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
     for d in dirs {
         let _ = std::fs::remove_dir(d);
     }
     let _ = std::fs::remove_dir(&rec.root);
     Ok(out)
+}
+
+/// Run this uninstaller again with administrator rights (Windows asks) and
+/// wait for it. Returns its exit code.
+pub fn uninstall_as_admin(record: &Path, owner: Option<isize>) -> Result<u32> {
+    let exe = std::env::current_exe().map_err(|e| Error::disk("Couldn't find the uninstaller", e))?;
+    let params = format!("--uninstall \"{}\" --elevated --quiet", record.display());
+    let p = rivet_platform::elevate::run_elevated(&exe, &params, owner).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            Error::new(
+                ErrorKind::Usage,
+                "This program was installed with administrator rights; removing it needs them too, and the request was declined",
+            )
+        } else {
+            Error::new(ErrorKind::Other, format!("Couldn't start the uninstaller: {e}"))
+        }
+    })?;
+    Ok(p.wait(std::time::Duration::from_secs(600)).unwrap_or(1))
 }
 
 /// An uninstaller inside the install folder can't delete itself: copy it to
@@ -591,5 +668,27 @@ mod tests {
                 .is_err()
         );
         assert!(PostInstall::default().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod elevated_tests {
+    use super::*;
+
+    #[test]
+    fn elevated_uninstall_only_trusts_protected_records() {
+        // A record in a folder anyone can write: refused before reading it.
+        let tmp = std::env::temp_dir().join(format!("rivet-elev-{}", std::process::id()));
+        let rec = tmp.join(crate::download::STATE_DIR).join(RECORD);
+        let e = uninstall_elevated(&rec).unwrap_err();
+        assert!(e.message.contains("only administrators"), "{}", e.message);
+        let e = uninstall_elevated(&tmp.join("install.txt")).unwrap_err();
+        assert!(e.message.contains("not an install record"), "{}", e.message);
+        // Containment, case-insensitively, without "..".
+        let root = Path::new(r"C:\Program Files\App");
+        assert!(inside(Path::new(r"c:\program files\app\bin\x.exe"), root));
+        assert!(!inside(Path::new(r"C:\Program Files\App2\x.exe"), root));
+        assert!(!inside(Path::new(r"C:\Program Files\App\..\Other\x"), root));
+        assert!(!inside(Path::new(r"C:\Windows\x.dll"), root));
     }
 }
