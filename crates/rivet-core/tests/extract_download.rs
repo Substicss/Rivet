@@ -217,17 +217,102 @@ fn keep_archive_extracts_from_the_growing_file() {
 }
 
 #[test]
-fn sevenz_is_downloaded_then_extracted() {
+fn sevenz_is_read_through_ranges_and_never_stored() {
     let f = files(6, 50_000);
     let archive = sevenz_of(&f, "dl");
-    let (_srv, url) = serve("/s.7z", archive.clone());
+    let (srv, url) = serve("/s.7z", archive.clone());
     let dest = tmpdir("7z");
     let mut s = spec(&url, &dest);
     s.extract = true;
-    let o = run(&s).result.unwrap();
+    let r = run(&s);
+    let infos = r.infos();
+    let o = r.result.unwrap();
     assert_eq!(o.extracted.as_ref().unwrap().format, "7z");
     check(&dest, &f);
-    assert!(dest.join("s.7z").exists(), "7z needs the archive on disk");
+    assert!(!dest.join("s.7z").exists(), "the archive must not be stored");
+    no_leftovers(&dest);
+    assert!(infos.iter().any(|i| i.contains("nothing is stored")), "{infos:?}");
+    // The index at the end was read with a range, not by downloading it all.
+    let log = srv.log();
+    assert!(
+        log.iter().any(|l| l.range.as_deref().is_some_and(|x| {
+            let start: u64 = x[6..].split('-').next().unwrap().parse().unwrap();
+            start > archive.len() as u64 / 2
+        })),
+        "{log:?}"
+    );
+    // Not much more than the archive itself went over the wire.
+    eprintln!("7z over ranges: {} bytes sent for a {}-byte archive", srv.bytes_sent(), archive.len());
+    assert!(srv.bytes_sent() < archive.len() as u64 * 5 / 4, "{} sent", srv.bytes_sent());
+}
+
+#[test]
+fn sevenz_without_ranges_is_downloaded_first() {
+    let f = files(4, 30_000);
+    let archive = sevenz_of(&f, "noranges");
+    let mut res = Resource::new(Content::Bytes(Arc::new(archive.clone())));
+    res.ranges = false;
+    let (_srv, url) = server_with("/n.7z", res);
+    let dest = tmpdir("7z-noranges");
+    let mut s = spec(&url, &dest);
+    s.extract = true;
+    let r = run(&s);
+    let infos = r.infos();
+    r.result.unwrap();
+    check(&dest, &f);
+    assert!(infos.iter().any(|i| i.contains("can't send parts")), "{infos:?}");
+}
+
+#[test]
+fn sevenz_over_ranges_survives_drops_and_honours_picks() {
+    let f = files(8, 120_000);
+    let archive = sevenz_of(&f, "drops");
+    let (srv, url) = serve("/d.7z", archive.clone());
+    // Connections drop after 200 KB, three times.
+    srv.with(|c| {
+        c.faults.drop_after = Some(200_000);
+        c.faults.drop_count = 3;
+    });
+    let dest = tmpdir("7z-drops");
+    let mut s = spec(&url, &dest);
+    s.extract = true;
+    s.retry_base_delay = Duration::from_millis(10);
+    let o = run(&s).result.unwrap();
+    assert_eq!(o.extracted.unwrap().stats.files, f.len() as u64);
+    check(&dest, &f);
+
+    // Only some files, and the preview lists the archive before downloading.
+    let picked = tmpdir("7z-picks");
+    let mut s = spec(&url, &picked);
+    s.extract = true;
+    let plan = rivet_core::download::plan(&s, &Control::new()).unwrap();
+    let entries = plan.entries.expect("a remote 7z is listed up front");
+    assert_eq!(entries.iter().filter(|e| !e.dir).count(), f.len());
+    s.select.include = rivet_core::route::glob::parse_list("**/dir1/**").unwrap();
+    let o = run(&s).result.unwrap();
+    let st = o.extracted.unwrap().stats;
+    assert_eq!(st.files, f.iter().filter(|(n, _)| n.contains("dir1")).count() as u64);
+}
+
+#[test]
+fn sevenz_with_a_whole_archive_hash_is_downloaded_first() {
+    let f = files(3, 20_000);
+    let archive = sevenz_of(&f, "hash");
+    let mut h = Hasher::new(HashAlgo::Sha256);
+    h.update(&archive);
+    let (_srv, url) = serve("/h.7z", archive.clone());
+    let dest = tmpdir("7z-hash");
+    let mut s = spec(&url, &dest);
+    s.extract = true;
+    s.expected = Some(Expected {
+        algo: HashAlgo::Sha256,
+        digest: h.finalize(),
+    });
+    let r = run(&s);
+    let infos = r.infos();
+    r.result.unwrap();
+    check(&dest, &f);
+    assert!(!infos.iter().any(|i| i.contains("nothing is stored")));
 }
 
 #[test]

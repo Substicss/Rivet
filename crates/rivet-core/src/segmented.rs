@@ -42,6 +42,10 @@ const RAMP_GAIN: f64 = 1.10;
 const RAMP_LOSS: f64 = 0.90;
 /// Minimum pause before opening new connections after a 429/503.
 const LIMIT_COOLDOWN: Duration = Duration::from_secs(3);
+/// Retrying a server that said it's busy (429/503): wait at least this
+/// much per attempt, whatever its Retry-After says, so a slot it is about
+/// to free isn't asked for again and again first.
+const BUSY_RETRY_MIN: Duration = Duration::from_millis(250);
 
 struct Mirror {
     orig: Url,
@@ -422,7 +426,10 @@ impl<'a> Ctx<'_, 'a> {
                 if n >= 5 && self.enabled() > 1 {
                     self.disable(mi, &err);
                 }
-                let delay = job.retry_delay(*my_fails, after);
+                let mut delay = job.retry_delay(*my_fails, after);
+                if matches!(status, Some(429 | 503)) {
+                    delay = delay.max(BUSY_RETRY_MIN * *my_fails);
+                }
                 job.progress.retries.fetch_add(1, Relaxed);
                 (job.events)(Event::Retry {
                     attempt: *my_fails,

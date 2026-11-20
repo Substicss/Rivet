@@ -544,9 +544,11 @@ impl<'a> Job<'a> {
             .spec
             .retry_base_delay
             .saturating_mul(1 << attempt.saturating_sub(1).min(5));
-        after
-            .map(|a| a.min(Duration::from_secs(60)))
-            .unwrap_or(exp.min(Duration::from_secs(15)))
+        // Retry-After is a lower bound, not a replacement for backing off:
+        // a busy server saying "0" mustn't turn retries into hammering.
+        exp.min(Duration::from_secs(15))
+            .max(after.unwrap_or_default())
+            .min(Duration::from_secs(60))
     }
 
     /// Sleep, waking early (with an error) if the job is stopped.
@@ -775,6 +777,7 @@ pub fn plan(spec: &DownloadSpec, control: &Control) -> Result<Plan> {
     let entries = if spec.extract {
         prefetch_central_directory(&job, &acc, &file_name)
             .map(|(cd, _)| crate::extract::from_central_directory(&cd))
+            .or_else(|| list_7z_ranged(&job, &acc, &file_name))
     } else {
         None
     };
@@ -894,6 +897,17 @@ fn download_once(
         .unwrap_or_default();
     if spec.extract && !spec.keep_archive && !needs_random_access(&name_hint) {
         return download_streaming(job, created_dest, started);
+    }
+    // 7z without keeping it: read it through byte ranges (its index is at
+    // the end), so the archive is never stored. A whole-archive hash needs
+    // every byte in order: then it's downloaded first, as without ranges.
+    if spec.extract
+        && !spec.keep_archive
+        && spec.expected.is_none()
+        && needs_random_access(&name_hint)
+        && let Some(o) = download_7z_ranged(&job, created_dest, started)?
+    {
+        return Ok(o);
     }
 
     // ---- Previous session? ------------------------------------------------
@@ -1563,6 +1577,331 @@ fn prefetch_central_directory(
             None
         }
     }
+}
+
+/// Bytes worth reading through (instead of opening a new range) to reach a
+/// position a little ahead.
+const SKIP_AHEAD: u64 = 1 << 20;
+/// Ranges start this small after a jump (a jump abandons what the server
+/// already sent) and grow while reading carries on in order.
+const RANGE_FIRST: u64 = 64 << 10;
+const RANGE_MAX: u64 = 64 << 20;
+/// Recently read bytes kept in memory: archive libraries step back a
+/// little (and buffered readers drop what they held on every seek), which
+/// would otherwise mean asking the server again.
+const RANGE_CACHE: usize = 2 << 20;
+
+/// A download read like a file: positioned reads over byte ranges. One
+/// connection streams forward from where reading is; jumping elsewhere (the
+/// index at the end of a 7z) opens another range. Retries with backoff,
+/// honours the download cap and stop requests, and refuses a file that
+/// changed on the server (If-Range).
+struct RangedReader<'j, 'a> {
+    job: &'j Job<'a>,
+    url: Url,
+    validator: Option<String>,
+    total: u64,
+    pos: u64,
+    /// The open range: connection, its position, its end (exclusive).
+    link: Option<(Link<'a>, u64, u64)>,
+    /// Size of the next range.
+    window: u64,
+    /// Recently read pieces: (offset, bytes), oldest first.
+    cache: std::collections::VecDeque<(u64, Vec<u8>)>,
+    cached: usize,
+    attempts: u32,
+    /// Why reading failed, when it did (the archive library only sees an
+    /// I/O error).
+    failed: Option<Error>,
+}
+
+impl<'j, 'a> RangedReader<'j, 'a> {
+    fn new(job: &'j Job<'a>, acc: &Accepted, total: u64) -> Self {
+        RangedReader {
+            job,
+            url: acc.final_url.clone(),
+            validator: acc.validator.header_value().map(str::to_string),
+            total,
+            pos: 0,
+            link: None,
+            window: RANGE_FIRST,
+            cache: Default::default(),
+            cached: 0,
+            attempts: 0,
+            failed: None,
+        }
+    }
+
+    fn cached_bytes(&self, buf: &mut [u8]) -> usize {
+        for (start, b) in &self.cache {
+            if self.pos >= *start && self.pos < start + b.len() as u64 {
+                let at = (self.pos - start) as usize;
+                let n = buf.len().min(b.len() - at);
+                buf[..n].copy_from_slice(&b[at..at + n]);
+                return n;
+            }
+        }
+        0
+    }
+
+    fn remember(&mut self, start: u64, data: &[u8]) {
+        match self.cache.back_mut() {
+            Some((s, b)) if *s + b.len() as u64 == start => b.extend_from_slice(data),
+            _ => self.cache.push_back((start, data.to_vec())),
+        }
+        self.cached += data.len();
+        while self.cached > RANGE_CACHE {
+            let pieces = self.cache.len();
+            let (s, b) = self.cache.front_mut().unwrap();
+            let over = self.cached - RANGE_CACHE;
+            if b.len() <= over || pieces > 1 && b.len() <= RANGE_CACHE / 2 {
+                self.cached -= b.len();
+                self.cache.pop_front();
+            } else {
+                // One long piece: drop its oldest part.
+                b.drain(..over);
+                *s += over as u64;
+                self.cached -= over;
+            }
+        }
+    }
+
+    fn fail(&mut self, e: Error) -> io::Error {
+        let m = e.message.clone();
+        self.failed = Some(e);
+        io::Error::other(m)
+    }
+
+    fn open(&mut self) -> std::result::Result<(), Fail> {
+        let end = (self.pos + self.window).min(self.total);
+        let (link, resp, acc) = self.job.request(
+            &self.url,
+            self.pos,
+            Some(end - 1),
+            self.validator.as_deref(),
+            true,
+            false,
+            None,
+        )?;
+        if resp.status != 206 || acc.start != self.pos {
+            return Err(Fail::Fatal(Error::new(
+                ErrorKind::Changed,
+                "The archive changed on the server while it was being read. Run again",
+            )));
+        }
+        self.link = Some((link, self.pos, end));
+        Ok(())
+    }
+}
+
+impl io::Read for RangedReader<'_, '_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos >= self.total || buf.is_empty() {
+            return Ok(0);
+        }
+        let n = self.cached_bytes(buf);
+        if n > 0 {
+            self.pos += n as u64;
+            return Ok(n);
+        }
+        // The open range is used up: carry on with a bigger one.
+        if let Some((_, lp, end)) = &self.link
+            && *lp == *end
+        {
+            if self.pos == *end {
+                self.window = (self.window * 4).min(RANGE_MAX);
+            }
+            self.link = None;
+        }
+        // A little ahead of the open connection: read through the gap.
+        if let Some((_, lp, end)) = &self.link
+            && *lp != self.pos
+        {
+            let (lp, end) = (*lp, *end);
+            if self.pos > lp && self.pos < end && self.pos - lp <= SKIP_AHEAD {
+                let mut gap = self.pos - lp;
+                let mut tmp = [0u8; 16 * 1024];
+                let mut ok = true;
+                while gap > 0 {
+                    let (link, p, _) = self.link.as_mut().unwrap();
+                    let k = (gap as usize).min(tmp.len());
+                    match link.c.read_body(&mut tmp[..k]) {
+                        Ok(n) if n > 0 => {
+                            gap -= n as u64;
+                            *p += n as u64;
+                            self.job.progress.received.fetch_add(n as u64, Relaxed);
+                        }
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !ok {
+                    self.link = None;
+                }
+            } else {
+                // A jump: what the server sends next is unknown, start small.
+                self.link = None;
+                self.window = RANGE_FIRST;
+            }
+        }
+        loop {
+            if let Some(r) = self.job.control.stopped() {
+                return Err(self.fail(stopped_error(r)));
+            }
+            if self.link.is_none() {
+                match self.open() {
+                    Ok(()) => {}
+                    Err(Fail::Retry { err, after, .. }) => {
+                        self.attempts += 1;
+                        if self.attempts > self.job.spec.max_retries {
+                            return Err(self.fail(err));
+                        }
+                        if let Err(f) = self.job.backoff(self.attempts, after, &err.to_string()) {
+                            return Err(self.fail(fail_to_error(f)));
+                        }
+                        continue;
+                    }
+                    Err(f) => return Err(self.fail(fail_to_error(f))),
+                }
+            }
+            let (_, lp0, end0) = self.link.as_ref().unwrap();
+            let want = buf.len().min((end0 - lp0) as usize).min(256 * 1024);
+            self.job.spec.limits.download.take(want as u64, self.job.control);
+            let (link, lp, _) = self.link.as_mut().unwrap();
+            match link.c.read_body(&mut buf[..want]) {
+                Ok(n) if n > 0 => {
+                    *lp += n as u64;
+                    let at = self.pos;
+                    self.pos += n as u64;
+                    self.remember(at, &buf[..n]);
+                    self.attempts = 0;
+                    self.job.progress.received.fetch_add(n as u64, Relaxed);
+                    self.job.progress.consumed.fetch_max(self.pos, Relaxed);
+                    return Ok(n);
+                }
+                // Cut off early or broken: reconnect where we are.
+                r => {
+                    self.link = None;
+                    self.attempts += 1;
+                    let why = match r {
+                        Err(e) => e.to_string(),
+                        _ => "the connection closed early".into(),
+                    };
+                    if self.attempts > self.job.spec.max_retries {
+                        return Err(self.fail(Error::new(
+                            ErrorKind::Network,
+                            format!("Reading the archive failed ({why}); gave up after {} attempts. Run again to resume", self.attempts),
+                        )));
+                    }
+                    if let Err(f) = self.job.backoff(self.attempts, None, &why) {
+                        return Err(self.fail(fail_to_error(f)));
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl io::Seek for RangedReader<'_, '_> {
+    fn seek(&mut self, to: io::SeekFrom) -> io::Result<u64> {
+        let p = match to {
+            io::SeekFrom::Start(p) => p as i128,
+            io::SeekFrom::End(d) => self.total as i128 + d as i128,
+            io::SeekFrom::Current(d) => self.pos as i128 + d as i128,
+        };
+        if p < 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "seek before the start"));
+        }
+        self.pos = p as u64;
+        Ok(self.pos)
+    }
+}
+
+/// A 7z on a server with byte ranges: its entries, from its index alone.
+fn list_7z_ranged(job: &Job<'_>, acc: &Accepted, name: &str) -> Option<Vec<crate::extract::EntryInfo>> {
+    let total = acc.total?;
+    if !acc.ranges || !needs_random_access(name) {
+        return None;
+    }
+    let mut rr = RangedReader::new(job, acc, total);
+    crate::extract::sevenz::list_from(io::BufReader::with_capacity(64 * 1024, &mut rr)).ok()
+}
+
+/// Extract a 7z straight from the server through byte ranges. Ok(None):
+/// the server can't do that (no ranges or no size), so download it first.
+fn download_7z_ranged(job: &Job<'_>, created_dest: bool, started: Instant) -> Result<Option<Outcome>> {
+    let spec = job.spec;
+    let progress = job.progress;
+    let mut attempts = 0u32;
+    // A one-byte probe: size, ranges and validator.
+    let (_probe, acc) = job
+        .request_retrying_to(0, Some(0), None, &mut attempts)
+        .map_err(fail_to_error)?;
+    let (Some(total), true) = (acc.total, acc.ranges) else {
+        (job.events)(Event::Info(
+            "the server can't send parts of the file, so the 7z archive is downloaded before extracting".into(),
+        ));
+        return Ok(None);
+    };
+    drop(_probe);
+    progress.total.store(total, Relaxed);
+    progress.resumed_from.store(0, Relaxed);
+    progress.written.store(0, Relaxed);
+    progress.map.clear();
+    let log_path = extract_log_path(&spec.dest_dir, &spec.url);
+    if log_path.exists() {
+        (job.events)(Event::Info(
+            "resuming: files the previous attempt finished will be skipped".into(),
+        ));
+    }
+    (job.events)(Event::Info(
+        "7z: reading the index from the end, then the data in order (nothing is stored)".into(),
+    ));
+    let tag = archive_tag(Some(total), &acc.validator);
+    let opts = extract_opts(spec, &tag);
+    let mut rr = RangedReader::new(job, &acc, total);
+    let r = crate::extract::sevenz::extract_7z_from(
+        io::BufReader::with_capacity(1 << 20, &mut rr),
+        &spec.dest_dir,
+        &opts,
+        progress,
+        job.control,
+    );
+    let failed = rr.failed.take();
+    let rep = match (r, failed) {
+        (Ok(rep), _) => rep,
+        // The network (or a stop) is the cause, not a damaged archive.
+        (Err(e), Some(why)) if e.kind != ErrorKind::Interrupted && e.kind != ErrorKind::Cancelled => {
+            if created_dest {
+                let _ = fs::remove_dir(&spec.dest_dir);
+            }
+            return Err(why);
+        }
+        (Err(e), _) => {
+            if created_dest {
+                let _ = fs::remove_dir(&spec.dest_dir);
+            }
+            return Err(e);
+        }
+    };
+    if spec.check == crate::extract::Check::Off {
+        let _ = fs::remove_file(&log_path);
+        let _ = fs::remove_dir(spec.dest_dir.join(STATE_DIR));
+    }
+    Ok(Some(Outcome {
+        path: spec.dest_dir.clone(),
+        bytes: progress.received.load(Relaxed),
+        elapsed: started.elapsed(),
+        resumed_from: 0,
+        digest: None,
+        final_url: acc.final_url.to_string(),
+        skipped: false,
+        peak_connections: 1,
+        extracted: Some(rep),
+        peak_buffer_bytes: 1 << 20,
+    }))
 }
 
 fn extract_opts(spec: &DownloadSpec, tag: &str) -> crate::extract::ExtractOptions {

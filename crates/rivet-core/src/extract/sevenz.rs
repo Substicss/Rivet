@@ -1,6 +1,6 @@
 //! 7z extraction. A 7z archive keeps its index at the end, so it needs random
-//! access: it is extracted from a file on disk (a local archive, or the
-//! downloaded part file) rather than from a stream. Entries go through the
+//! access: a local file, the downloaded part file, or a download read through
+//! byte ranges (see `RangedReader` in `download.rs`). Entries go through the
 //! same output sink as every other format, with the same path safety,
 //! overwrite policy, rollback and resume log. CRCs are verified by the decoder.
 
@@ -11,7 +11,7 @@ use crate::control::{Control, StopReason};
 use crate::error::{Error, ErrorKind, Result};
 use crate::progress::{Progress, Stage};
 use sevenz_rust2::{ArchiveEntry, ArchiveReader, Password};
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek};
 use std::path::Path;
 
 fn seven_err(e: sevenz_rust2::Error) -> Error {
@@ -75,6 +75,37 @@ pub fn extract_7z(
     progress: &Progress,
     control: &Control,
 ) -> Result<ExtractReport> {
+    let f = std::fs::File::open(archive)
+        .map_err(|e| Error::disk(format!("Couldn't open {}", archive.display()), e))?;
+    extract_7z_from(BufReader::with_capacity(1 << 20, f), dest, opts, progress, control)
+}
+
+/// Entries of a 7z archive (reads only its index).
+pub fn list_from<R: Read + Seek>(r: R) -> Result<Vec<super::EntryInfo>> {
+    let ar = ArchiveReader::new(r, Password::empty()).map_err(seven_err)?;
+    Ok(ar
+        .archive()
+        .files
+        .iter()
+        .filter(|e| !e.is_anti_item)
+        .filter_map(|e| {
+            safe_path(&e.name).ok().flatten().map(|p| super::EntryInfo {
+                path: super::slash(&p.rel),
+                size: e.size,
+                dir: e.is_directory,
+            })
+        })
+        .collect())
+}
+
+/// Extract a 7z archive from any seekable reader.
+pub fn extract_7z_from<R: Read + Seek>(
+    reader: R,
+    dest: &Path,
+    opts: &ExtractOptions,
+    progress: &Progress,
+    control: &Control,
+) -> Result<ExtractReport> {
     progress.set_stage(Stage::Extracting);
     let mut sink = OutputSink::new(
         opts.router(dest),
@@ -89,10 +120,7 @@ pub fn extract_7z(
     sink.set_check(opts.check);
     let mut warn = Vec::new();
     let result = (|| -> Result<()> {
-        let f = std::fs::File::open(archive)
-            .map_err(|e| Error::disk(format!("Couldn't open {}", archive.display()), e))?;
-        let mut ar = ArchiveReader::new(BufReader::with_capacity(1 << 20, f), Password::empty())
-            .map_err(seven_err)?;
+        let mut ar = ArchiveReader::new(reader, Password::empty()).map_err(seven_err)?;
         let names: Vec<(String, u64)> = ar
             .archive()
             .files

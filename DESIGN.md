@@ -449,10 +449,7 @@ Known limits and trade-offs:
   (budget 3 MiB).
 
 Known limits and trade-offs:
-* **7z isn't pipelined.** Its index is at the end and folders can be solid,
-  so it's downloaded to disk first and then extracted. A seekable reader that
-  blocks on not-yet-downloaded ranges, with the scheduler prioritising them,
-  would allow overlap later.
+* **7z isn't pipelined** (superseded later: see 5j).
 * **Streaming resume re-downloads the archive** (finished files are
   skipped, not re-written). Starting the download at the first unfinished
   zip or tar entry is a possible optimisation. `--keep-archive` resumes
@@ -1061,6 +1058,34 @@ Known limits:
 * The app: typing or pasting a folder path, or dropping a folder on the
   Source row (the rest of the window still takes a folder as the
   destination). The Browse button stays a file picker.
+
+## 5j. 7z straight from the server (built)
+
+* A 7z keeps its index at the end. On a server with byte ranges, the
+  download is read like a file (`RangedReader` in `download.rs`) and handed
+  to the 7z decoder, which reads the index from the end and then the
+  folders in order. The archive is never stored and extraction runs while
+  it downloads. The preview and the component picker get the remote 7z's
+  file list the same way (only the index is fetched).
+* Ranges are bounded: 64 KiB after a jump (what the server already sent is
+  abandoned on a jump), growing 4x per range while reading continues in
+  order, up to 64 MiB. The last 2 MiB read are kept, because the decoder
+  steps back a little and buffered readers drop their contents on every
+  seek. Measured on the test server: 0.1% more bytes sent than the
+  archive's size, compared with 48% before the cache.
+* Retries reconnect where reading is (with backoff, up to the retry
+  limit); If-Range turns a file changed on the server into a clear error.
+  The download cap and stop requests apply; the resume log skips finished
+  files on a re-run (the archive is read again).
+* Without ranges, or with a whole-archive hash (which needs every byte in
+  order), the 7z is downloaded first, as before.
+* One connection: a 7z's solid folders decode in order, so parallel
+  segments wouldn't speed up extraction.
+* Found along the way (all downloads): `Retry-After` replaced the backoff,
+  so a busy server answering 503 with `Retry-After: 0` got retried
+  instantly and the job could give up within milliseconds (a flaky
+  connection-limit test showed it). Retry-After is now a lower bound on
+  the backoff, and retries after 429/503 wait at least 250 ms per attempt.
 
 ## 6. Build environment
 * Rust stable, `x86_64-pc-windows-msvc` target, with Visual Studio 2022 Build

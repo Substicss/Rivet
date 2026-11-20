@@ -24,7 +24,7 @@ small static executables.
 
 | file | what | lite build | full build |
 |---|---|---|---|
-| `rivet.exe` | the app (GUI) | about 2.2 MiB | about 5.7 MiB |
+| `rivet.exe` | the app (GUI) | about 2.3 MiB | about 5.7 MiB |
 | `rivet-cli.exe` | console / silent / scripted use | about 2.1 MiB | about 5.6 MiB |
 
 The **lite** build does HTTP(S) and archives. The **full** build adds
@@ -271,7 +271,9 @@ rivet-cli D:\game.torrent --dest D:\Games --include "*.exe;*.dll;data/**" --rout
   with byte ranges, the zip index is read first, so every file's size and CRC
   are known up front, along with space and overwrite conflicts. `--keep-archive`
   also saves the archive and extracts from it as it grows. 7z keeps its index
-  at the end, so a 7z is downloaded first and then extracted. A local archive
+  at the end: on servers that send parts of a file (most do), Rivet reads the
+  index first and then the data in order, so the 7z is never stored either;
+  otherwise (or with a whole-archive `--sha256`) it's downloaded first. A local archive
   path in place of a link just extracts it.
 * **Safe extraction.** Entries that would land outside the destination
   (`../`, absolute paths, drive letters, `:` streams) stop the job. Reserved
@@ -444,7 +446,7 @@ speed.
 cargo test --workspace
 ```
 
-This runs 260 tests (278 with
+This runs 263 tests (281 with
 `--features rivet-cli/torrent,rivet-core/torrent,rivet-gui/torrent` for the
 full build), most against a local HTTP server that can drop
 connections, stall, throttle each connection, limit concurrent connections,
@@ -505,6 +507,10 @@ redirect, return error statuses, and swap the file mid-download. Areas covered:
   picks and routes, exit codes, from the CLI and the app; refusing `--run`,
   other options and tampered job files; pipe squatting; the protocol and
   the elevated-uninstall rules
+* 7z straight from the server: index read from the end by a range, nothing
+  stored, bytes sent within 25% of the archive's size, dropped connections,
+  picks and the up-front file list, and the download-first fallbacks (no
+  ranges, whole-archive hash)
 * installing from a folder: copy with times, empty folders and progress,
   picks and routes, verify and repair, overwrite policies, links and old
   records skipped, and copies into the folder itself refused
