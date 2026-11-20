@@ -27,6 +27,9 @@ pub fn from_central_directory(cd: &[CdEntry]) -> Vec<EntryInfo> {
 /// Entries of a local archive. Compressed tars are decompressed to read their
 /// headers (data is skipped, nothing is written). Not an archive: one entry.
 pub fn list_file(archive: &Path) -> Result<Vec<EntryInfo>> {
+    if archive.is_dir() {
+        return super::folder::list(archive);
+    }
     let open_err = |e| Error::disk(format!("Couldn't open {}", archive.display()), e);
     let f = std::fs::File::open(archive).map_err(open_err)?;
     let total = f.metadata().map_err(open_err)?.len();

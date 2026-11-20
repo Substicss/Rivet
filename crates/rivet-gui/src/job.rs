@@ -398,30 +398,26 @@ fn plan_http(spec: &DownloadSpec, control: &Control) -> Result<PlanInfo, Error> 
 
 fn plan_local(spec: &DownloadSpec) -> Result<PlanInfo, Error> {
     let path = Path::new(spec.url.trim());
-    if path.is_dir() {
-        return Err(Error::new(
-            ErrorKind::Usage,
-            "Installing from a folder isn't supported yet: give an archive (.zip, .7z, .tar.*)",
-        ));
-    }
-    if !path.is_file() {
+    let folder = path.is_dir();
+    if !folder && !path.is_file() {
         return Err(Error::new(
             ErrorKind::Usage,
             format!(
-                "{} doesn't exist. Give a link (https://...), a magnet link, a .torrent or an archive",
+                "{} doesn't exist. Give a link (https://...), a magnet link, a .torrent, an archive or a folder",
                 path.display()
             ),
         ));
     }
-    let size = std::fs::metadata(path).map(|m| m.len()).ok();
     let entries = extract::list_file(path)?;
     let bytes: u64 = entries.iter().filter(|e| !e.dir).map(|e| e.size).sum();
+    let size = if folder { Some(bytes) } else { std::fs::metadata(path).map(|m| m.len()).ok() };
     let files = entries.iter().filter(|e| !e.dir).count();
     let mut lines = vec![(
         format!(
-            "Local archive  ·  {} files, {} unpacked  ·  nothing is downloaded{}",
+            "{}  ·  {} files, {}  ·  nothing is downloaded{}",
+            if folder { "Local folder" } else { "Local archive" },
             files,
-            human(bytes),
+            if folder { human(bytes) } else { format!("{} unpacked", human(bytes)) },
             defender_note(files).map(|n| format!("  ·  {n}")).unwrap_or_default()
         ),
         Tone::Strong,

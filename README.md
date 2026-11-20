@@ -25,7 +25,7 @@ small static executables.
 | file | what | lite build | full build |
 |---|---|---|---|
 | `rivet.exe` | the app (GUI) | about 2.2 MiB | about 5.7 MiB |
-| `rivet-cli.exe` | console / silent / scripted use | about 2.1 MiB | about 5.5 MiB |
+| `rivet-cli.exe` | console / silent / scripted use | about 2.1 MiB | about 5.6 MiB |
 
 The **lite** build does HTTP(S) and archives. The **full** build adds
 BitTorrent and magnet links (through [librqbit](https://github.com/ikatson/rqbit)).
@@ -182,6 +182,16 @@ The progress line says what a rule is doing (`auto: paused: on battery`).
 In the app the rules are at the bottom of the **Limits** panel, and the
 status line shows "Paused: on battery (resumes by itself)". Presets save
 them. Your own limits stay as you set them; the rules work on top of them.
+
+## Installing from a folder
+
+A folder works as a source too: `rivet-cli "D:\Setup\Game" --dest "C:\Games\Game"`,
+or drop the folder on the app's Source row (dropped anywhere else, a folder
+is the destination). Routes, picks, overwrite policies, verify and repair,
+limits, the elevated helper and post-install all work as for an archive.
+Links inside the folder (symbolic links, junctions) aren't followed, an
+earlier Rivet install's `.rivet` records aren't copied, and installing a
+folder into itself is refused.
 
 ## Administrator rights, Defender, disc images
 
@@ -434,7 +444,7 @@ speed.
 cargo test --workspace
 ```
 
-This runs 256 tests (274 with
+This runs 260 tests (278 with
 `--features rivet-cli/torrent,rivet-core/torrent,rivet-gui/torrent` for the
 full build), most against a local HTTP server that can drop
 connections, stall, throttle each connection, limit concurrent connections,
@@ -495,6 +505,9 @@ redirect, return error statuses, and swap the file mid-download. Areas covered:
   picks and routes, exit codes, from the CLI and the app; refusing `--run`,
   other options and tampered job files; pipe squatting; the protocol and
   the elevated-uninstall rules
+* installing from a folder: copy with times, empty folders and progress,
+  picks and routes, verify and repair, overwrite policies, links and old
+  records skipped, and copies into the folder itself refused
 * disc images built by Windows' own IMAPI2 (ISO 9660, Joliet, UDF 1.02,
   2.01 and 2.50), extracted locally and streamed, with picks, verify, and
   cut-short or corrupted images

@@ -9,6 +9,7 @@
 //! separately.
 
 pub mod cp437;
+pub mod folder;
 pub mod iso;
 pub mod list;
 pub mod out;
@@ -582,7 +583,8 @@ pub fn zip_check(
 }
 
 /// Extract a local archive file. Zips get their central directory read
-/// first (random access is free locally). 7z goes through [`sevenz`].
+/// first (random access is free locally). 7z goes through [`sevenz`]. A
+/// folder is copied ([`folder`]).
 pub fn extract_file(
     archive: &Path,
     dest: &Path,
@@ -590,6 +592,9 @@ pub fn extract_file(
     progress: &Progress,
     control: &Control,
 ) -> Result<ExtractReport> {
+    if archive.is_dir() {
+        return folder::extract_folder(archive, dest, opts, progress, control);
+    }
     let open_err = |e| Error::disk(format!("Couldn't open {}", archive.display()), e);
     let f = std::fs::File::open(archive).map_err(open_err)?;
     let total = f.metadata().map_err(open_err)?.len();

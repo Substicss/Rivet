@@ -17,6 +17,7 @@ rivet-cli: fast, resumable downloads straight to their destination
 USAGE:
     rivet-cli [OPTIONS] <URL> [--dest <DIR>]
     rivet-cli [OPTIONS] <ARCHIVE-FILE> --dest <DIR>     (extract a local archive)
+    rivet-cli [OPTIONS] <FOLDER> --dest <DIR>           (install from a folder)
     rivet-cli [OPTIONS] <MAGNET | .torrent> --dest <DIR> (full build only)
     rivet-cli [OPTIONS] <SOURCE> <SOURCE>... --dest <DIR> (a queue: one after another)
 
@@ -1183,17 +1184,19 @@ fn run_one(args: Args, control: &Arc<Control>, t0: Instant) -> ExitCode {
         return torrent_job(&args, ta, &control, &out, t0);
     }
 
-    // A local archive instead of a link: extract it.
+    // A local archive (or folder) instead of a link: install it.
     let is_url = {
         let l = args.spec.url.to_ascii_lowercase();
         l.starts_with("http://") || l.starts_with("https://")
     };
     let progress = Progress::default();
     let done = AtomicBool::new(false);
-    if !is_url && std::path::Path::new(&args.spec.url).is_file() {
+    let local = std::path::Path::new(&args.spec.url);
+    if !is_url && (local.is_file() || local.is_dir()) {
+        let folder = local.is_dir();
         if args.extract == ExtractMode::No {
             eprintln!(
-                "error: {} is a local file; nothing to download",
+                "error: {} is on this PC; there's nothing to download (drop --no-extract to install it)",
                 args.spec.url
             );
             return ExitCode::from(2);
@@ -1213,7 +1216,7 @@ fn run_one(args: Args, control: &Arc<Control>, t0: Instant) -> ExitCode {
             return match rivet_core::extract::list_file(std::path::Path::new(&args.spec.url)) {
                 Ok(entries) => {
                     println!("Plan (dry run: nothing was written)");
-                    println!("  Archive     {}", args.spec.url);
+                    println!("  {}      {}", if folder { "Folder " } else { "Archive" }, args.spec.url);
                     print_layout(&args.spec, &entries, args.list)
                 }
                 Err(e) => {
@@ -1222,7 +1225,11 @@ fn run_one(args: Args, control: &Arc<Control>, t0: Instant) -> ExitCode {
                 }
             };
         }
-        out.line(&format!("Extracting {}", args.spec.url));
+        out.line(&format!(
+            "{} {}",
+            if folder { "Copying" } else { "Extracting" },
+            args.spec.url
+        ));
         let r = std::thread::scope(|s| {
             if !args.silent || WORKER.get().is_some() {
                 s.spawn(|| progress_loop(&progress, &done, &out, &args.spec.limits, false));

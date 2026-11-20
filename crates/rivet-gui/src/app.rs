@@ -30,7 +30,7 @@ use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetFocus, SetFocus, VK_RETURN,
 };
-use windows_sys::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
+use windows_sys::Win32::UI::Shell::{DragFinish, DragQueryFileW, DragQueryPoint, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 // ---- control IDs -------------------------------------------------------------
@@ -3916,12 +3916,17 @@ fn handle(a: &'static App, h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LR
         WM_DROPFILES => {
             let drop = w as HDROP;
             let mut buf = [0u16; 32768];
-            // SAFETY: valid HDROP from the message; buffer with its length.
+            let mut pt = POINT { x: 0, y: 0 };
+            // SAFETY: valid HDROP from the message; buffers with their lengths.
             let n = unsafe { DragQueryFileW(drop, 0, buf.as_mut_ptr(), buf.len() as u32) };
+            unsafe { DragQueryPoint(drop, &mut pt) };
             unsafe { DragFinish(drop) };
             if n > 0 && !matches!(a.st.get(), St::Running | St::Stopping) {
                 let p = ui::from_wide(&buf);
-                if std::path::Path::new(&p).is_dir() {
+                // A folder dropped on the Source row is the source (install
+                // from a folder); anywhere else it's the destination.
+                let on_source = pt.y < a.areas.get().dest_label.top;
+                if std::path::Path::new(&p).is_dir() && !on_source {
                     a.dest_user_set.set(true);
                     ui::set_text(hw.dest, &p);
                 } else {

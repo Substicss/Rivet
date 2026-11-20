@@ -1075,3 +1075,28 @@ fn the_helper_refuses_commands_and_tampered_jobs() {
     assert!(t0.elapsed() < Duration::from_secs(5));
     assert!(o.stdout.is_empty() && o.stderr.is_empty());
 }
+
+#[test]
+fn installs_from_a_folder() {
+    let dir = tmpdir("from-folder");
+    let src = dir.join("My App");
+    std::fs::create_dir_all(src.join("bin")).unwrap();
+    std::fs::write(src.join("bin/app.exe"), b"exe").unwrap();
+    std::fs::write(src.join("readme.txt"), b"hi").unwrap();
+    let dest = dir.join("installed");
+    let o = cli(&[d(&src), "--dest", d(&dest), "--exclude", "*.txt"]);
+    let out = text(&o);
+    assert!(o.status.success(), "{out}");
+    assert!(out.contains("Copying"), "{out}");
+    assert!(out.contains("from folder"), "{out}");
+    assert_eq!(std::fs::read(dest.join("bin/app.exe")).unwrap(), b"exe");
+    assert!(!dest.join("readme.txt").exists());
+    // A dry run lists it as a folder; --no-extract makes no sense for one.
+    let o = cli(&[d(&src), "--dest", d(&dest), "--dry-run"]);
+    assert!(text(&o).contains("Folder"), "{}", text(&o));
+    let o = cli(&[d(&src), "--dest", d(&dest), "--no-extract"]);
+    assert_eq!(o.status.code(), Some(2));
+    // Into itself: refused.
+    let o = cli(&[d(&src), "--dest", d(&src.join("copy"))]);
+    assert_eq!(o.status.code(), Some(2), "{}", text(&o));
+}

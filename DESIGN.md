@@ -1043,6 +1043,25 @@ Known limits:
   NVMe drives, and unbuffered writes already keep the file cache clear. It
   hasn't been benchmarked here.
 
+## 5i. Installing from a folder (built)
+
+* `extract/folder.rs`: a local folder goes through the same output sink
+  as an archive (`extract_file` and `list_file` accept folders), so routes,
+  picks, overwrite, verify/repair, rollback, the resume log, limits,
+  unbuffered big files, the helper and post-install behave the same.
+* The walk is sorted and iterative (depth capped), and doesn't follow
+  links: anything with a reparse point (symbolic links, junctions) is
+  skipped with a warning, since it could point outside the folder or back
+  into it. A top-level `.rivet` (an earlier install's record and
+  uninstaller) is skipped.
+* Refused up front: a destination or route target that is the source or
+  inside it (resolved through existing ancestors, case-insensitively).
+* A file whose size changes while it's copied fails the job ("changed
+  while it was being copied") rather than installing a torn copy.
+* The app: typing or pasting a folder path, or dropping a folder on the
+  Source row (the rest of the window still takes a folder as the
+  destination). The Browse button stays a file picker.
+
 ## 6. Build environment
 * Rust stable, `x86_64-pc-windows-msvc` target, with Visual Studio 2022 Build
   Tools (C++ x64 workload) for the linker and the C parts of the hash crates.
