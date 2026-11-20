@@ -1,0 +1,8 @@
+[package]
+name = "rivet-h2"
+description = "Minimal HTTP/2 codec for Rivet: HPACK (RFC 7541) and frame headers (RFC 9113). No dependencies."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]

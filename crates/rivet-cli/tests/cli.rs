@@ -1100,3 +1100,27 @@ fn installs_from_a_folder() {
     let o = cli(&[d(&src), "--dest", d(&src.join("copy"))]);
     assert_eq!(o.status.code(), Some(2), "{}", text(&o));
 }
+
+#[test]
+fn downloads_over_http2() {
+    let content = Content::Generated {
+        len: 2_500_000,
+        seed: 41,
+    };
+    let mut cfg = Config {
+        h2: true,
+        ..Default::default()
+    };
+    cfg.resources.insert("/h2.bin".into(), Resource::new(content.clone()));
+    let srv = TestServer::start(cfg).unwrap();
+    let dir = tmpdir("h2");
+    let o = Command::new(EXE)
+        .args([&srv.url("/h2.bin"), "--dest", d(&dir)])
+        .env("RIVET_H2C", "1")
+        .output()
+        .unwrap();
+    let out = text(&o);
+    assert!(o.status.success(), "{out}");
+    assert!(out.contains("HTTP/2 with 127.0.0.1"), "{out}");
+    assert!(read_eq(&dir.join("h2.bin"), &content));
+}

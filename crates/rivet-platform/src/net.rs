@@ -85,6 +85,11 @@ pub struct NetOptions {
     /// On real internet links auto-tuning matched or beat every fixed size
     /// tried, and small fixed buffers capped the TCP window badly.
     pub recv_buffer: Option<usize>,
+    /// Offer HTTP/2 in the TLS handshake (ALPN "h2" before "http/1.1").
+    pub http2: bool,
+    /// Speak HTTP/2 to plain-HTTP servers without negotiating ("h2c with
+    /// prior knowledge"). For tests: real servers negotiate it over TLS.
+    pub h2c: bool,
 }
 
 impl Default for NetOptions {
@@ -94,6 +99,8 @@ impl Default for NetOptions {
             read_timeout: Duration::from_secs(30),
             nodelay: true,
             recv_buffer: None,
+            http2: false,
+            h2c: false,
         }
     }
 }
@@ -131,6 +138,24 @@ impl Write for Transport {
             Transport::Tls(s) => s.flush(),
         }
     }
+}
+
+impl Transport {
+    /// The server chose HTTP/2 in the TLS handshake.
+    pub fn is_h2(&self) -> bool {
+        match self {
+            Transport::Plain(_) => false,
+            #[cfg(windows)]
+            Transport::Tls(s) => s.negotiated_application_protocol().ok().flatten().as_deref() == Some(b"h2"),
+        }
+    }
+}
+
+/// The TLS handshake failed because the server only speaks protocols we
+/// didn't offer (e.g. HTTP/2 only).
+pub fn is_alpn_mismatch(e: &ConnectError) -> bool {
+    // SEC_E_APPLICATION_PROTOCOL_MISMATCH
+    matches!(e, ConnectError::Tls(x) if x.raw_os_error() == Some(0x8009_0367_u32 as i32))
 }
 
 /// Lets another thread abort a blocked read or write (cancel, pause, stall).
@@ -227,11 +252,11 @@ pub fn connect(
     if !tls {
         return Ok((Transport::Plain(stream), handle));
     }
-    tls_wrap(host, stream).map(|t| (t, handle))
+    tls_wrap(host, stream, opts.http2).map(|t| (t, handle))
 }
 
 #[cfg(windows)]
-fn tls_wrap(host: &str, stream: NetStream) -> Result<Transport, ConnectError> {
+fn tls_wrap(host: &str, stream: NetStream, http2: bool) -> Result<Transport, ConnectError> {
     use schannel::schannel_cred::{Direction, SchannelCred};
     use schannel::tls_stream::{Builder, HandshakeError};
     let cred = SchannelCred::builder()
@@ -240,7 +265,11 @@ fn tls_wrap(host: &str, stream: NetStream) -> Result<Transport, ConnectError> {
     // Default builder: hostname checking ON, chain validated with
     // CERT_CHAIN_POLICY_SSL against the system store. Never relaxed.
     let mut b = Builder::new();
-    b.domain(host).request_application_protocols(&[b"http/1.1"]);
+    if http2 {
+        b.domain(host).request_application_protocols(&[b"h2", b"http/1.1"]);
+    } else {
+        b.domain(host).request_application_protocols(&[b"http/1.1"]);
+    }
     match b.connect(cred, stream) {
         Ok(s) => Ok(Transport::Tls(Box::new(s))),
         Err(HandshakeError::Failure(e)) => Err(ConnectError::Tls(e)),
@@ -252,7 +281,7 @@ fn tls_wrap(host: &str, stream: NetStream) -> Result<Transport, ConnectError> {
 }
 
 #[cfg(not(windows))]
-fn tls_wrap(_host: &str, _stream: NetStream) -> Result<Transport, ConnectError> {
+fn tls_wrap(_host: &str, _stream: NetStream, _http2: bool) -> Result<Transport, ConnectError> {
     Err(ConnectError::Tls(io::Error::new(
         io::ErrorKind::Unsupported,
         "TLS backend not implemented on this platform yet",

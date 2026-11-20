@@ -2313,6 +2313,7 @@ dependencies = [
  "librqbit-core",
  "librqbit-sha1-wrapper",
  "reqwest",
+ "rivet-h2",
  "rivet-platform",
  "rivet-testserver",
  "sevenz-rust2",
@@ -2335,6 +2336,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rivet-h2"
+version = "0.1.0"
+
+[[package]]
 name = "rivet-platform"
 version = "0.1.0"
 dependencies = [
@@ -2345,6 +2350,9 @@ dependencies = [
 [[package]]
 name = "rivet-testserver"
 version = "0.1.0"
+dependencies = [
+ "rivet-h2",
+]
 
 [[package]]
 name = "rlimit"

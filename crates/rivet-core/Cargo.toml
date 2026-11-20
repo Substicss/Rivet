@@ -33,6 +33,7 @@ flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] 
 httparse = "1.10.1"
 liblzma = { version = "0.4.9", default-features = false, features = ["static", "parallel"] }
 rivet-platform = { path = "../rivet-platform" }
+rivet-h2 = { path = "../rivet-h2" }
 sevenz-rust2 = { version = "0.25.0", default-features = false, features = ["deflate"] }
 sha2 = "0.11.1"
 zstd = { version = "0.14.4", default-features = false }

@@ -210,6 +210,13 @@ pub(crate) fn file_plan(
     (bs, count)
 }
 
+/// Hosts that turned HTTP/1.1 down (asked for HTTP/2) during this run.
+static H2_ONLY: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn h2_only(host: &str) -> bool {
+    H2_ONLY.lock().unwrap().iter().any(|h| h == host)
+}
+
 /// Archives that need random access (index at the end) can't be extracted
 /// from a pure stream: they are downloaded to disk first.
 fn needs_random_access(name: &str) -> bool {
@@ -400,29 +407,7 @@ impl<'a> Job<'a> {
             }
             let (mut link, resp) = match sent {
                 Some(x) => x,
-                None => {
-                    let (io, handle) = net::connect(&url.host, url.port, tls, &self.spec.net)
-                        .map_err(|e| connect_fail(&url, e))?;
-                    let guard = self.control.register(handle);
-                    let mut link = Link {
-                        c: Conn::new(io),
-                        guard,
-                    };
-                    let resp = link
-                        .c
-                        .send_request("GET", &url, &headers)
-                        .and_then(|_| link.c.read_response(false))
-                        .map_err(|e| Fail::Retry {
-                            err: Error::io(
-                                ErrorKind::Network,
-                                format!("No usable response from {}", url.host),
-                                e,
-                            ),
-                            after: None,
-                            status: None,
-                        })?;
-                    (link, resp)
-                }
+                None => self.connect_and_ask(&url, tls, &headers)?,
             };
 
             if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
@@ -467,6 +452,80 @@ impl<'a> Job<'a> {
                 start_url
             ),
         )))
+    }
+
+    /// Open a connection to `url` and send the request. HTTP/1.1 unless the
+    /// user asked for HTTP/2 or the server turns HTTP/1.1 down; such hosts
+    /// are remembered for the rest of the run.
+    fn connect_and_ask(
+        &self,
+        url: &Url,
+        tls: bool,
+        headers: &[(&str, &str)],
+    ) -> std::result::Result<(Link<'a>, Response), Fail> {
+        let mut net = self.spec.net.clone();
+        if h2_only(&url.host) {
+            net.http2 = true;
+        }
+        loop {
+            let (io, handle) = match net::connect(&url.host, url.port, tls, &net) {
+                Err(e) if tls && !net.http2 && net::is_alpn_mismatch(&e) => {
+                    self.needs_h2(&url.host);
+                    net.http2 = true;
+                    continue;
+                }
+                r => r.map_err(|e| connect_fail(url, e))?,
+            };
+            let guard = self.control.register(handle);
+            let h2 = io.is_h2() || (!tls && net.h2c);
+            let no_answer = |e| Fail::Retry {
+                err: Error::io(
+                    ErrorKind::Network,
+                    format!("No usable response from {}", url.host),
+                    e,
+                ),
+                after: None,
+                status: None,
+            };
+            if h2 {
+                self.note_h2(&url.host);
+            }
+            let c = if h2 { Conn::new_h2(io).map_err(no_answer)? } else { Conn::new(io) };
+            let mut link = Link { c, guard };
+            let resp = link
+                .c
+                .send_request("GET", url, headers)
+                .and_then(|_| link.c.read_response(false))
+                .map_err(no_answer)?;
+            // HTTP/1.1 refused in favour of HTTP/2.
+            let upgrade_h2 = resp
+                .header("upgrade")
+                .is_some_and(|u| u.split(',').any(|x| x.trim().eq_ignore_ascii_case("h2")));
+            if tls && !h2 && !net.http2 && (resp.status == 505 || (resp.status == 426 && upgrade_h2)) {
+                self.needs_h2(&url.host);
+                net.http2 = true;
+                continue;
+            }
+            return Ok((link, resp));
+        }
+    }
+
+    /// Say once per host that HTTP/2 is in use.
+    fn note_h2(&self, host: &str) {
+        static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let mut v = SAID.lock().unwrap();
+        if !v.iter().any(|h| h == host) {
+            v.push(host.to_string());
+            (self.events)(Event::Info(format!("HTTP/2 with {host}")));
+        }
+    }
+
+    fn needs_h2(&self, host: &str) {
+        let mut v = H2_ONLY.lock().unwrap();
+        if !v.iter().any(|h| h == host) {
+            v.push(host.to_string());
+            (self.events)(Event::Info(format!("{host} only speaks HTTP/2: using it")));
+        }
     }
 
     /// Request the primary URL with retry and backoff until it succeeds, fails

@@ -6,6 +6,7 @@ members = [
     "crates/rivet-cli",
     "crates/rivet-gui",
     "crates/rivet-testserver",
+    "crates/rivet-h2",
     "xtask",
 ]
 default-members = ["crates/rivet-cli", "crates/rivet-gui"]

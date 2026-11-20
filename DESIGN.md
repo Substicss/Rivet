@@ -90,7 +90,7 @@ later in the doc that disagrees.
 | area | choice | why |
 |---|---|---|
 | concurrency (changed in (a)) | **blocking I/O, one thread per connection** (≤16) plus writer and verifier threads with 256 KiB stacks. No async runtime in the lite build | 4–16 connections don't need an async runtime. Saves roughly 1 MB (tokio + hyper). Cancel works by shutting down the socket. The `full` build gets tokio through librqbit anyway |
-| HTTP (changed in (a)) | **own HTTP/1.1 client** on `httparse`: Content-Length, chunked and close-delimited bodies, redirects, Range/If-Range. TLS ALPN offers `http/1.1` only | body bytes go straight from the socket into pooled aligned buffers with no allocation (the spec's hot-loop rule). Range segments need separate TCP connections anyway (see section 2). **Open question for (b):** add the `h2` crate (~300 KB) for the rare h2-only servers? |
+| HTTP (changed in (a)) | **own HTTP/1.1 client** on `httparse`: Content-Length, chunked and close-delimited bodies, redirects, Range/If-Range. TLS ALPN offers `http/1.1` only | body bytes go straight from the socket into pooled aligned buffers with no allocation (the spec's hot-loop rule). Range segments need separate TCP connections anyway (see section 2). HTTP/2 came later with its own small codec (5k), used when a server needs it or with `--http2`. |
 | TLS | **SChannel** (OS TLS) via `schannel`/`tokio-native-tls` with ALPN | validation by the OS cert store, always on. Roughly 1 MB smaller than rustls+ring. Linux build will use rustls |
 | deflate | libdeflate for whole entries ≤ buffer budget, `zlib-rs` streaming for larger ones | libdeflate cannot stream (see 3.4) |
 | zstd | `zstd` (libzstd, decoder-only build) | see 3.4 on threading |
@@ -389,9 +389,7 @@ Known limits and trade-offs:
   cost.
 * There are no duplicate "endgame" requests. Splitting down to `min_split`
   plus the stall handoff covers slow tails.
-* **Open question:** HTTP/2 support via the `h2` crate (~300 KB) for the rare
-  servers that only speak HTTP/2. Segmenting needs separate TCP connections
-  either way.
+* HTTP/2: built later without the `h2` crate (see 5k).
 * Writing far ahead in a preallocated file makes NTFS zero-fill the gap below
   the furthest write, an extra write the OS cache mostly absorbs.
   `SetFileValidData` (admin only, approved for large unbuffered files)
@@ -1086,6 +1084,46 @@ Known limits:
   instantly and the job could give up within milliseconds (a flaky
   connection-limit test showed it). Retry-After is now a lower bound on
   the backoff, and retries after 429/503 wait at least 250 ms per attempt.
+
+## 5k. HTTP/2 (built)
+
+* Its own small codec crate, `rivet-h2` (no dependencies): frame headers
+  and HPACK. The Huffman code and static table are generated from the
+  RFC 7541 text, and the decoder passes all of the RFC's Appendix C
+  examples (with and without Huffman coding, including the dynamic-table
+  evictions). The `h2` crate wasn't used: it needs an async runtime, which
+  the lite build doesn't have, and it would have pushed the full build
+  past its size budget.
+* The client lives in `http.rs`'s connection, next to HTTP/1.1, with the
+  same interface, so the engine (segments, retries, ranges, streaming
+  extraction, the ranged 7z reader) didn't change. One request at a time
+  per connection: parallel segments use separate connections either way,
+  so multiplexing wouldn't speed anything up.
+  - Sends the preface and settings (push off, 8 MiB stream window,
+    16 MiB connection window, 1 MiB frames) and replenishes the windows
+    as data is read.
+  - Reads DATA straight into the caller's buffers, with no extra copy.
+  - Answers PING and SETTINGS, honours GOAWAY and RST_STREAM, and decodes
+    every header block (also other streams' and trailers), so the HPACK
+    state stays in step.
+  - Checks Content-Length against what arrived.
+  - Requests are encoded as literals without indexing, so the server's
+    table never changes.
+* When it's used: HTTP/1.1 stays the default. HTTP/2 is offered in the TLS
+  handshake (ALPN) with `--http2`, or after a server turns HTTP/1.1 down:
+  a handshake that fails because no offered protocol fits, or a 505 / 426
+  "upgrade to h2" answer. That host then gets HTTP/2 for the rest of the
+  run ("<host> only speaks HTTP/2: using it"). Each host that is spoken
+  to in HTTP/2 is noted once ("HTTP/2 with <host>").
+* Tests: the test server got an HTTP/2 mode (cleartext, prior knowledge;
+  its response logic is now shared with HTTP/1.1), honouring the client's
+  flow-control windows. Covered: parallel segments, one 20 MB stream
+  (needs the window updates), dropped connections, a redirect and a zip
+  index fetch reusing a connection, errors. Checked by hand once against
+  a public HTTPS server: HTTP/2 negotiated through SChannel, and the file
+  matched a separate download byte for byte.
+* Not covered by automated tests: the fallback from HTTP/1.1 (no server
+  that refuses HTTP/1.1 was available to try).
 
 ## 6. Build environment
 * Rust stable, `x86_64-pc-windows-msvc` target, with Visual Studio 2022 Build

@@ -125,6 +125,8 @@ OTHER:
         --buffers <N>          In-flight buffers (RAM cap = N x buffer size) [default: 16]
         --buffer-size <KIB>    Buffer size in KiB [default: 1024]
         --recv-buffer <KIB>    Force SO_RCVBUF (disables Windows auto-tuning)
+        --http2                Prefer HTTP/2 (otherwise used only when a server
+                               turns HTTP/1.1 down)
     -h, --help                 Show this help
     -V, --version              Show version
 
@@ -433,6 +435,7 @@ fn parse_args(argv: Vec<std::ffi::OsString>) -> Result<Option<Args>, String> {
                 ov.push(Box::new(move |x| *x = s.clone()));
             }
             Long("defender-exclusion") => defender = true,
+            Long("http2") => spec.net.http2 = true,
             Long("cpu") => {
                 let v: u32 = n(&mut p, "--cpu")?;
                 if !(1..=100).contains(&v) {
@@ -599,6 +602,10 @@ fn parse_args(argv: Vec<std::ffi::OsString>) -> Result<Option<Args>, String> {
     }
     if !skips.is_empty() {
         spec.select.skip = Arc::new(skips.into_iter().collect());
+    }
+    // Test hook: HTTP/2 to plain-HTTP servers without negotiating.
+    if std::env::var_os("RIVET_H2C").is_some() {
+        spec.net.h2c = true;
     }
     if spec.buffer_size == 0 || spec.buffers < 2 {
         return Err("--buffers must be at least 2 and --buffer-size at least 4".into());

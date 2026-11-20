@@ -10,3 +10,4 @@ name = "rivet-testserver"
 path = "src/main.rs"
 
 [dependencies]
+rivet-h2 = { path = "../rivet-h2" }

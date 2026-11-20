@@ -67,6 +67,7 @@ const ALLOWED: &[(&str, bool)] = &[
     ("--buffers", true),
     ("--buffer-size", true),
     ("--recv-buffer", true),
+    ("--http2", false),
     ("--window", true),
     ("--profile", true),
     ("-p", true),
@@ -309,6 +310,9 @@ pub fn job_args(
     flag("--read-timeout", Some(spec.net.read_timeout.as_secs_f64().to_string()));
     if let Some(r) = spec.net.recv_buffer {
         flag("--recv-buffer", Some((r / 1024).max(1).to_string()));
+    }
+    if spec.net.http2 {
+        flag("--http2", None);
     }
     flag("--buffers", Some(spec.buffers.to_string()));
     flag("--buffer-size", Some((spec.buffer_size / 1024).max(4).to_string()));

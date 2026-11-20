@@ -18,14 +18,15 @@ small static executables.
 > target), installing into folders that need administrator rights (an
 > elevated helper, asked for only then), disc images (ISO 9660 / Joliet /
 > UDF), Defender awareness with an opt-in temporary exclusion, and
-> storage-aware writing. See [DESIGN.md](DESIGN.md).
+> storage-aware writing, and HTTP/2 for servers that require it (`--http2`
+> prefers it). See [DESIGN.md](DESIGN.md).
 
 ## Executables
 
 | file | what | lite build | full build |
 |---|---|---|---|
-| `rivet.exe` | the app (GUI) | about 2.3 MiB | about 5.7 MiB |
-| `rivet-cli.exe` | console / silent / scripted use | about 2.1 MiB | about 5.6 MiB |
+| `rivet.exe` | the app (GUI) | about 2.3 MiB | about 5.8 MiB |
+| `rivet-cli.exe` | console / silent / scripted use | about 2.2 MiB | about 5.6 MiB |
 
 The **lite** build does HTTP(S) and archives. The **full** build adds
 BitTorrent and magnet links (through [librqbit](https://github.com/ikatson/rqbit)).
@@ -446,7 +447,7 @@ speed.
 cargo test --workspace
 ```
 
-This runs 263 tests (281 with
+This runs 272 tests (290 with
 `--features rivet-cli/torrent,rivet-core/torrent,rivet-gui/torrent` for the
 full build), most against a local HTTP server that can drop
 connections, stall, throttle each connection, limit concurrent connections,
@@ -507,6 +508,10 @@ redirect, return error statuses, and swap the file mid-download. Areas covered:
   picks and routes, exit codes, from the CLI and the app; refusing `--run`,
   other options and tampered job files; pipe squatting; the protocol and
   the elevated-uninstall rules
+* HTTP/2 against the test server's HTTP/2 mode: parallel segments, one
+  long stream that needs flow-control window updates, dropped connections,
+  connection reuse (redirects, zip index), errors; and the HPACK decoder
+  against every example in RFC 7541
 * 7z straight from the server: index read from the end by a range, nothing
   stored, bytes sent within 25% of the archive's size, dropped connections,
   picks and the up-front file list, and the download-first fallbacks (no

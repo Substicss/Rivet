@@ -1,8 +1,11 @@
-//! Minimal blocking HTTP/1.1 client connection.
+//! Minimal blocking HTTP client connection: HTTP/1.1, and HTTP/2 for servers
+//! that require it (one request at a time per connection; parallel segments
+//! use separate connections either way).
 //!
 //! The body is read straight into caller-provided buffers (pooled, aligned), so
 //! the download hot loop does no allocation and no extra copy beyond what TLS
-//! decryption needs. Header parsing uses `httparse`.
+//! decryption needs. HTTP/1.1 header parsing uses `httparse`; HTTP/2 framing
+//! and HPACK come from `rivet-h2`.
 
 use crate::url::Url;
 use std::io::{self, Read, Write};
@@ -50,7 +53,39 @@ enum Body {
     Length(u64),
     UntilClose,
     Chunked(Chunk),
+    /// HTTP/2: DATA frames until END_STREAM.
+    H2,
     Done,
+}
+
+/// Per-stream receive window we grant (SETTINGS_INITIAL_WINDOW_SIZE).
+const H2_STREAM_WINDOW: u32 = 8 << 20;
+/// Connection receive window we grant.
+const H2_CONN_WINDOW: u32 = 16 << 20;
+/// Largest frame we accept (SETTINGS_MAX_FRAME_SIZE).
+const H2_MAX_FRAME: u32 = 1 << 20;
+/// Our HPACK table size (the default).
+const H2_TABLE: usize = 4096;
+
+/// HTTP/2 connection state.
+struct H2 {
+    dec: rivet_h2::hpack::Decoder,
+    next_stream: u32,
+    /// The stream of the current request (0 = none yet).
+    stream: u32,
+    /// DATA bytes left in the current frame, then padding to skip.
+    data_left: u32,
+    pad_left: u32,
+    /// The current DATA frame ends the stream.
+    end_after: bool,
+    /// Bytes received since our last WINDOW_UPDATE (connection, stream).
+    unacked_conn: u32,
+    unacked_stream: u32,
+    /// GOAWAY: the last stream the server will still answer.
+    goaway: Option<u32>,
+    /// Content-Length, to check the body against.
+    expect: Option<u64>,
+    got: u64,
 }
 
 pub struct Conn<S> {
@@ -61,6 +96,7 @@ pub struct Conn<S> {
     body: Body,
     wbuf: Vec<u8>,
     keep_alive: bool,
+    h2: Option<Box<H2>>,
 }
 
 fn bad(msg: &str) -> io::Error {
@@ -77,12 +113,55 @@ impl<S: Read + Write> Conn<S> {
             body: Body::None,
             wbuf: Vec::with_capacity(512),
             keep_alive: false,
+            h2: None,
         }
+    }
+
+    /// An HTTP/2 connection (negotiated with ALPN, or known in advance):
+    /// sends the preface and our settings.
+    pub fn new_h2(io: S) -> io::Result<Self> {
+        use rivet_h2 as h;
+        let mut c = Self::new(io);
+        c.h2 = Some(Box::new(H2 {
+            dec: h::hpack::Decoder::new(H2_TABLE),
+            next_stream: 1,
+            stream: 0,
+            data_left: 0,
+            pad_left: 0,
+            end_after: false,
+            unacked_conn: 0,
+            unacked_stream: 0,
+            goaway: None,
+            expect: None,
+            got: 0,
+        }));
+        let mut w = h::PREFACE.to_vec();
+        w.extend(h::frame(
+            h::SETTINGS,
+            0,
+            0,
+            &h::settings(&[
+                (h::SETTINGS_ENABLE_PUSH, 0),
+                (h::SETTINGS_INITIAL_WINDOW_SIZE, H2_STREAM_WINDOW),
+                (h::SETTINGS_MAX_FRAME_SIZE, H2_MAX_FRAME),
+            ]),
+        ));
+        w.extend(h::window_update(0, H2_CONN_WINDOW - 65_535));
+        c.io.write_all(&w)?;
+        c.io.flush()?;
+        Ok(c)
+    }
+
+    pub fn is_h2(&self) -> bool {
+        self.h2.is_some()
     }
 
     /// True if the last response was fully read and the server allows another
     /// request on this connection.
     pub fn reusable(&self) -> bool {
+        if let Some(h) = &self.h2 {
+            return h.goaway.is_none() && matches!(self.body, Body::Done);
+        }
         self.keep_alive && matches!(self.body, Body::Done)
     }
 
@@ -92,6 +171,9 @@ impl<S: Read + Write> Conn<S> {
         url: &Url,
         headers: &[(&str, &str)],
     ) -> io::Result<()> {
+        if self.h2.is_some() {
+            return self.h2_send(method, url, headers);
+        }
         self.wbuf.clear();
         let w = &mut self.wbuf;
         w.extend_from_slice(method.as_bytes());
@@ -116,6 +198,9 @@ impl<S: Read + Write> Conn<S> {
 
     /// Read the response head (skipping 1xx interim responses) and set up body framing.
     pub fn read_response(&mut self, is_head: bool) -> io::Result<Response> {
+        if self.h2.is_some() {
+            return self.h2_response(is_head);
+        }
         loop {
             if self.rlen > self.rpos {
                 let mut hdrs = [httparse::EMPTY_HEADER; MAX_HEADERS];
@@ -186,8 +271,12 @@ impl<S: Read + Write> Conn<S> {
         if out.is_empty() {
             return Ok(0);
         }
+        if self.body == Body::H2 {
+            return self.h2_body(out);
+        }
         loop {
             match self.body {
+                Body::H2 => unreachable!(),
                 Body::None | Body::Done => return Ok(0),
                 Body::Length(rem) => {
                     let max = (out.len() as u64).min(rem) as usize;
@@ -261,6 +350,349 @@ impl<S: Read + Write> Conn<S> {
 
     pub fn body_done(&self) -> bool {
         matches!(self.body, Body::Done | Body::None)
+    }
+
+    // ---- HTTP/2 ------------------------------------------------------------
+
+    fn read_exact_raw(&mut self, mut buf: &mut [u8]) -> io::Result<()> {
+        while !buf.is_empty() {
+            let n = self.read_raw(buf)?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "the server closed the HTTP/2 connection",
+                ));
+            }
+            buf = &mut buf[n..];
+        }
+        Ok(())
+    }
+
+    fn h2_head(&mut self) -> io::Result<rivet_h2::Head> {
+        let mut b = [0u8; 9];
+        self.read_exact_raw(&mut b)?;
+        let h = rivet_h2::Head::parse(&b);
+        if h.len > H2_MAX_FRAME {
+            return Err(bad("HTTP/2 frame larger than allowed"));
+        }
+        Ok(h)
+    }
+
+    fn h2_payload(&mut self, len: u32) -> io::Result<Vec<u8>> {
+        let mut v = vec![0u8; len as usize];
+        self.read_exact_raw(&mut v)?;
+        Ok(v)
+    }
+
+    fn h2_skip(&mut self, mut len: u32) -> io::Result<()> {
+        let mut tmp = [0u8; 4096];
+        while len > 0 {
+            let n = (len as usize).min(tmp.len());
+            self.read_exact_raw(&mut tmp[..n])?;
+            len -= n as u32;
+        }
+        Ok(())
+    }
+
+    fn h2_write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.io.write_all(bytes)?;
+        self.io.flush()
+    }
+
+    fn h2_send(&mut self, method: &str, url: &Url, headers: &[(&str, &str)]) -> io::Result<()> {
+        let h = self.h2.as_mut().unwrap();
+        if h.goaway.is_some() {
+            return Err(bad("the server is closing this HTTP/2 connection"));
+        }
+        if h.stream != 0 && self.body != Body::Done {
+            return Err(bad("the previous HTTP/2 response isn't finished"));
+        }
+        let stream = h.next_stream;
+        h.next_stream += 2;
+        h.stream = stream;
+        (h.data_left, h.pad_left, h.end_after, h.unacked_stream, h.expect, h.got) = (0, 0, false, 0, None, 0);
+        let scheme = if url.scheme == crate::url::Scheme::Https { "https" } else { "http" };
+        let authority = url.host_header();
+        let names: Vec<String> = headers.iter().map(|(k, _)| k.to_ascii_lowercase()).collect();
+        let mut list: Vec<(&str, &str)> = vec![
+            (":method", method),
+            (":scheme", scheme),
+            (":authority", &authority),
+            (":path", &url.path_and_query),
+        ];
+        for ((_, v), n) in headers.iter().zip(&names) {
+            if v.contains(['\r', '\n']) {
+                return Err(bad("header value contains a line break"));
+            }
+            // Connection-specific headers don't exist in HTTP/2.
+            if matches!(
+                n.as_str(),
+                "host" | "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" | "te"
+            ) {
+                continue;
+            }
+            list.push((n, v));
+        }
+        let block = rivet_h2::hpack::encode(&list);
+        if block.len() > 16_384 {
+            return Err(bad("request headers too large"));
+        }
+        let f = rivet_h2::frame(
+            rivet_h2::HEADERS,
+            rivet_h2::END_HEADERS | rivet_h2::END_STREAM,
+            stream,
+            &block,
+        );
+        self.body = Body::None;
+        self.h2_write(&f)
+    }
+
+    /// Frames that aren't about our stream's headers or data. Returns an
+    /// error for what ends our stream or connection.
+    fn h2_other(&mut self, head: rivet_h2::Head) -> io::Result<()> {
+        use rivet_h2 as h;
+        let ours = self.h2.as_ref().unwrap().stream;
+        match head.kind {
+            h::SETTINGS => {
+                let p = self.h2_payload(head.len)?;
+                if head.flags & h::ACK == 0 {
+                    if p.len() % 6 != 0 {
+                        return Err(bad("malformed HTTP/2 SETTINGS"));
+                    }
+                    self.h2_write(&h::frame(h::SETTINGS, h::ACK, 0, &[]))?;
+                }
+            }
+            h::PING => {
+                let p = self.h2_payload(head.len)?;
+                if head.flags & h::ACK == 0 {
+                    self.h2_write(&h::frame(h::PING, h::ACK, 0, &p))?;
+                }
+            }
+            h::GOAWAY => {
+                let p = self.h2_payload(head.len)?;
+                if p.len() < 8 {
+                    return Err(bad("malformed HTTP/2 GOAWAY"));
+                }
+                let last = u32::from_be_bytes([p[0], p[1], p[2], p[3]]) & 0x7fff_ffff;
+                let code = u32::from_be_bytes([p[4], p[5], p[6], p[7]]);
+                self.h2.as_mut().unwrap().goaway = Some(last);
+                if last < ours {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        format!("the server closed the HTTP/2 connection ({})", h::error_name(code)),
+                    ));
+                }
+            }
+            h::RST_STREAM => {
+                let p = self.h2_payload(head.len)?;
+                if head.stream == ours && p.len() >= 4 {
+                    let code = u32::from_be_bytes([p[0], p[1], p[2], p[3]]);
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        format!("the server reset the HTTP/2 stream ({})", h::error_name(code)),
+                    ));
+                }
+            }
+            h::PUSH_PROMISE => return Err(bad("HTTP/2 server push, which Rivet turned off")),
+            h::DATA => {
+                // Another (abandoned) stream's data still counts for the
+                // connection's window.
+                self.h2_skip(head.len)?;
+                self.h2.as_mut().unwrap().unacked_conn += head.len;
+                self.h2_window()?;
+            }
+            h::HEADERS => {
+                // Decode anyway: the compression state is shared.
+                let block = self.h2_block(head)?;
+                self.h2.as_mut().unwrap().dec.decode(&block).map_err(|e| bad(&format!("HTTP/2 headers: {e}")))?;
+            }
+            _ => self.h2_skip(head.len)?, // WINDOW_UPDATE, PRIORITY, unknown
+        }
+        Ok(())
+    }
+
+    /// A HEADERS frame's whole header block (with any CONTINUATION frames).
+    fn h2_block(&mut self, head: rivet_h2::Head) -> io::Result<Vec<u8>> {
+        use rivet_h2 as h;
+        let p = self.h2_payload(head.len)?;
+        let mut s = &p[..];
+        let mut pad = 0usize;
+        if head.flags & h::PADDED != 0 {
+            pad = *s.first().ok_or_else(|| bad("malformed HTTP/2 HEADERS"))? as usize;
+            s = &s[1..];
+        }
+        if head.flags & h::PRIORITY_FLAG != 0 {
+            s = s.get(5..).ok_or_else(|| bad("malformed HTTP/2 HEADERS"))?;
+        }
+        let mut block = s.get(..s.len().checked_sub(pad).ok_or_else(|| bad("bad HTTP/2 padding"))?)
+            .ok_or_else(|| bad("bad HTTP/2 padding"))?
+            .to_vec();
+        let mut flags = head.flags;
+        while flags & h::END_HEADERS == 0 {
+            let c = self.h2_head()?;
+            if c.kind != h::CONTINUATION || c.stream != head.stream {
+                return Err(bad("HTTP/2 headers interrupted"));
+            }
+            block.extend(self.h2_payload(c.len)?);
+            if block.len() > 256 << 10 {
+                return Err(bad("HTTP/2 headers too large"));
+            }
+            flags = c.flags;
+        }
+        Ok(block)
+    }
+
+    fn h2_response(&mut self, is_head: bool) -> io::Result<Response> {
+        use rivet_h2 as h;
+        loop {
+            let head = self.h2_head()?;
+            let ours = self.h2.as_ref().unwrap().stream;
+            if head.stream != ours || head.kind != h::HEADERS {
+                if head.kind == h::DATA && head.stream == ours {
+                    return Err(bad("HTTP/2 data before the response headers"));
+                }
+                self.h2_other(head)?;
+                continue;
+            }
+            let block = self.h2_block(head)?;
+            let st = self.h2.as_mut().unwrap();
+            let fields = st.dec.decode(&block).map_err(|e| bad(&format!("HTTP/2 headers: {e}")))?;
+            let status: u16 = fields
+                .iter()
+                .find(|(n, _)| n == ":status")
+                .and_then(|(_, v)| v.parse().ok())
+                .ok_or_else(|| bad("HTTP/2 response without a status"))?;
+            let ended = head.flags & h::END_STREAM != 0;
+            if (100..200).contains(&status) && !ended {
+                continue;
+            }
+            let headers: Vec<(String, String)> = fields
+                .into_iter()
+                .filter(|(n, _)| !n.starts_with(':'))
+                .map(|(n, v)| (n.to_ascii_lowercase(), v.trim().to_string()))
+                .collect();
+            let mut resp = Response {
+                status,
+                reason: String::new(),
+                headers,
+                body: BodyKind::Empty,
+            };
+            let len = resp.header("content-length").and_then(|v| v.parse::<u64>().ok());
+            st.expect = len.filter(|_| !is_head);
+            st.got = 0;
+            resp.body = if ended || is_head || status == 204 || status == 304 {
+                BodyKind::Empty
+            } else {
+                match len {
+                    Some(n) => BodyKind::Length(n),
+                    None => BodyKind::UntilClose,
+                }
+            };
+            self.body = if ended { Body::Done } else { Body::H2 };
+            if ended {
+                self.h2_finish()?;
+            }
+            return Ok(resp);
+        }
+    }
+
+    /// Give the server more window once half of it is used.
+    fn h2_window(&mut self) -> io::Result<()> {
+        let h = self.h2.as_mut().unwrap();
+        let mut w = Vec::new();
+        if h.unacked_conn >= H2_CONN_WINDOW / 2 {
+            w.extend(rivet_h2::window_update(0, h.unacked_conn));
+            h.unacked_conn = 0;
+        }
+        if h.unacked_stream >= H2_STREAM_WINDOW / 2 && self.body == Body::H2 {
+            w.extend(rivet_h2::window_update(h.stream, h.unacked_stream));
+            h.unacked_stream = 0;
+        }
+        if w.is_empty() { Ok(()) } else { self.h2_write(&w) }
+    }
+
+    fn h2_finish(&mut self) -> io::Result<()> {
+        self.body = Body::Done;
+        let h = self.h2.as_ref().unwrap();
+        if let Some(n) = h.expect
+            && n != h.got
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("HTTP/2 body was {} bytes, not the {n} announced", h.got),
+            ));
+        }
+        Ok(())
+    }
+
+    fn h2_body(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        use rivet_h2 as h;
+        loop {
+            let st = self.h2.as_ref().unwrap();
+            if st.data_left > 0 {
+                let want = out.len().min(st.data_left as usize);
+                let n = self.read_raw(&mut out[..want])?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "the HTTP/2 connection closed inside a response",
+                    ));
+                }
+                let st = self.h2.as_mut().unwrap();
+                st.data_left -= n as u32;
+                st.got += n as u64;
+                if st.data_left == 0 {
+                    let (pad, end) = (st.pad_left, st.end_after);
+                    st.pad_left = 0;
+                    self.h2_skip(pad)?;
+                    if end {
+                        self.h2_finish()?;
+                    }
+                }
+                self.h2_window()?;
+                return Ok(n);
+            }
+            let head = self.h2_head()?;
+            let ours = self.h2.as_ref().unwrap().stream;
+            match head.kind {
+                h::DATA if head.stream == ours => {
+                    let st = self.h2.as_mut().unwrap();
+                    st.unacked_conn += head.len;
+                    st.unacked_stream += head.len;
+                    let mut len = head.len;
+                    let mut pad = 0u32;
+                    if head.flags & h::PADDED != 0 {
+                        let mut b = [0u8; 1];
+                        self.read_exact_raw(&mut b)?;
+                        pad = b[0] as u32;
+                        len = len.checked_sub(1 + pad).ok_or_else(|| bad("bad HTTP/2 padding"))?;
+                    }
+                    let st = self.h2.as_mut().unwrap();
+                    st.data_left = len;
+                    st.pad_left = pad;
+                    st.end_after = head.flags & h::END_STREAM != 0;
+                    if len == 0 {
+                        self.h2_skip(pad)?;
+                        if head.flags & h::END_STREAM != 0 {
+                            self.h2_finish()?;
+                            return Ok(0);
+                        }
+                    }
+                    self.h2_window()?;
+                }
+                h::HEADERS if head.stream == ours => {
+                    // Trailers: they end the stream.
+                    let block = self.h2_block(head)?;
+                    self.h2.as_mut().unwrap().dec.decode(&block).map_err(|e| bad(&format!("HTTP/2 headers: {e}")))?;
+                    if head.flags & h::END_STREAM == 0 {
+                        return Err(bad("HTTP/2 trailers without END_STREAM"));
+                    }
+                    self.h2_finish()?;
+                    return Ok(0);
+                }
+                _ => self.h2_other(head)?,
+            }
+        }
     }
 
     fn read_raw(&mut self, out: &mut [u8]) -> io::Result<usize> {
