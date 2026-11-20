@@ -522,10 +522,13 @@ redirect, return error statuses, and swap the file mid-download. Areas covered:
 
 **Smart App Control:** with SAC on, Windows blocks the unsigned executables
 Cargo produces (build scripts and test binaries) with "os error 4551". Build on
-a machine or VM where SAC is off. Release binaries must be **code-signed** with
-a publicly trusted certificate (for example Azure Trusted Signing or an OV/EV
-certificate). Otherwise SmartScreen warns and SAC blocks them outright on
-users' machines. A self-signed certificate isn't enough.
+a machine or VM where SAC is off.
+
+**Releases are unsigned.** On first run Windows shows "Windows protected your
+PC": click **More info**, then **Run anyway**. PCs with Smart App Control on
+block unsigned programs outright; there, Rivet only runs with SAC turned off
+(Windows Security > App & browser control). Signing would need a publicly
+trusted certificate; a self-signed one doesn't help.
 
 ## Distributing on itch.io
 
@@ -552,8 +555,9 @@ changed, and players get patches), run `butler login` once, then:
 cargo xtask package --butler your-itch-name/rivet:windows
 ```
 
-The `:windows` channel name tells itch.io it's a Windows build. Sign the exes
-before a public release (see above).
+The `:windows` channel name tells itch.io it's a Windows build. The exes are
+unsigned, so mention the "More info > Run anyway" step on the itch.io page
+(see above).
 
 ## Benchmarking
 
