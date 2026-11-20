@@ -26,7 +26,7 @@ small static executables.
 | file | what | lite build | full build |
 |---|---|---|---|
 | `rivet.exe` | the app (GUI) | about 2.3 MiB | about 5.8 MiB |
-| `rivet-cli.exe` | console / silent / scripted use | about 2.2 MiB | about 5.6 MiB |
+| `rivet-cli.exe` | console / silent / scripted use | about 2.2 MiB | about 5.7 MiB |
 
 The **lite** build does HTTP(S) and archives. The **full** build adds
 BitTorrent and magnet links (through [librqbit](https://github.com/ikatson/rqbit)).
@@ -367,8 +367,11 @@ rivet-cli D:\game.torrent --dest D:\Games --include "*.exe;*.dll;data/**" --rout
     (minutes) stops it earlier.
   - Torrent HTTPS (trackers, `.torrent` links) also uses Windows' TLS, so
     certificates are checked by Windows here too.
-  - Not supported yet: web seeds (BEP 19). A torrent whose only source is
-    an HTTP web seed won't download.
+  - Web seeds (BEP 19: HTTP mirrors the torrent lists, also `ws=` in
+    magnet links) are used first: files come from the mirror at full HTTP
+    speed, then the torrent's hashes check every piece and peers fill in
+    anything missing or wrong, so a bad mirror can't spoil the install. The
+    plan shows the mirror hosts; `--no-web-seeds` skips them.
 * **Resuming an extraction.** Ctrl+C keeps the files finished so far. The
   next run skips them, as long as the archive on the server is unchanged
   (same size and ETag). The archive itself is downloaded again unless
@@ -447,7 +450,7 @@ speed.
 cargo test --workspace
 ```
 
-This runs 272 tests (290 with
+This runs 272 tests (294 with
 `--features rivet-cli/torrent,rivet-core/torrent,rivet-gui/torrent` for the
 full build), most against a local HTTP server that can drop
 connections, stall, throttle each connection, limit concurrent connections,
@@ -508,6 +511,9 @@ redirect, return error statuses, and swap the file mid-download. Areas covered:
   picks and routes, exit codes, from the CLI and the app; refusing `--run`,
   other options and tampered job files; pipe squatting; the protocol and
   the elevated-uninstall rules
+* web seeds: a torrent delivered by its mirror alone, a mirror sending a
+  wrong byte (fixed from a peer by the hash check), a mirror without the
+  files, and turning them off
 * HTTP/2 against the test server's HTTP/2 mode: parallel segments, one
   long stream that needs flow-control window updates, dropped connections,
   connection reuse (redirects, zip index), errors; and the HPACK decoder

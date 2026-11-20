@@ -82,6 +82,8 @@ pub struct TorrentSpec {
     pub metadata_timeout: Duration,
     /// Verify or repair an existing install (files are checked in place).
     pub check: crate::extract::Check,
+    /// Fetch files from the torrent's web seeds (HTTP mirrors) first.
+    pub web_seeds: bool,
 }
 
 impl TorrentSpec {
@@ -104,6 +106,7 @@ impl TorrentSpec {
             seed: None,
             metadata_timeout: Duration::from_secs(120),
             check: crate::extract::Check::Off,
+            web_seeds: true,
         }
     }
 
@@ -187,6 +190,8 @@ pub struct TorrentPlan {
     /// Peers the metadata lookup already found.
     pub peers_seen: usize,
     pub listen: Option<SocketAddr>,
+    /// Hosts of the web seeds (HTTP mirrors) files are fetched from first.
+    pub web_seeds: Vec<String>,
 }
 
 impl TorrentPlan {
@@ -386,6 +391,9 @@ pub struct Torrent {
     /// (path, length, padding) per torrent file, for re-planning.
     raw: Vec<(String, u64, bool)>,
     multi: bool,
+    /// Web seed URLs (BEP 19), and the torrent's name as the mirrors use it.
+    web_seed_urls: Vec<String>,
+    raw_name: String,
 }
 
 fn bps(v: u64) -> Option<NonZeroU32> {
@@ -621,10 +629,25 @@ impl Torrent {
             trackers: tracker_hosts,
             peers_seen: lo.seen_peers.len(),
             listen: spec.listen,
+            web_seeds: Vec::new(),
         };
+        let mut web_seed_urls = Vec::new();
+        if spec.web_seeds {
+            web_seed_urls.extend(url_list(&torrent_bytes));
+            web_seed_urls.extend(magnet_web_seeds(&spec.source));
+            web_seed_urls.dedup();
+        }
+        let mut plan = plan;
+        for h in web_seed_urls.iter().filter_map(|u| host_of(u)) {
+            if !plan.web_seeds.contains(&h) {
+                plan.web_seeds.push(h);
+            }
+        }
         Ok(Torrent {
             raw,
             multi,
+            web_seed_urls,
+            raw_name,
             rt,
             session,
             seen_peers: lo.seen_peers,
@@ -667,7 +690,10 @@ impl Torrent {
             torrent_bytes,
             trackers,
             seen_peers,
-            ..
+            raw,
+            multi,
+            web_seed_urls,
+            raw_name,
         } = self;
         let state_dir = spec.dest_dir.join(STATE_DIR);
         let scratch = state_dir.join(format!(
@@ -681,30 +707,66 @@ impl Torrent {
             }
         }
 
-        let slots = plan
+        // Where each file's bytes live while the torrent runs.
+        let slot_paths: Vec<(PathBuf, Option<PathBuf>)> = plan
             .files
             .iter()
             .enumerate()
             .map(|(i, f)| match &f.dest {
                 // Checking an install: read (and fix) the files in place.
-                Some(d) if spec.check != crate::extract::Check::Off => {
-                    Slot::new(d.clone(), Some(d.clone()), f.padding)
-                }
+                Some(d) if spec.check != crate::extract::Check::Off => (d.clone(), Some(d.clone())),
                 Some(d) => {
                     let mut p = d.clone().into_os_string();
                     p.push(PART_SUFFIX);
-                    Slot::new(PathBuf::from(p), Some(d.clone()), f.padding)
+                    (PathBuf::from(p), Some(d.clone()))
                 }
-                None if f.selected => Slot::new(scratch.join(&f.path), None, false),
-                None => Slot::new(scratch.join(format!("{i}.part")), None, f.padding),
+                None if f.selected => (scratch.join(&f.path), None),
+                None => (scratch.join(format!("{i}.part")), None),
             })
             .collect();
+
+        // Web seeds first: the torrent engine then checks every piece and
+        // fetches only what's missing or wrong from peers.
+        let mut seeded = WebSeeded::default();
+        if spec.check == crate::extract::Check::Off && !web_seed_urls.is_empty() {
+            seeded = web_seed(
+                &spec,
+                &plan,
+                &raw,
+                &raw_name,
+                multi,
+                &web_seed_urls,
+                &slot_paths,
+                progress,
+                control,
+                events,
+            );
+            if let Some(r) = control.stopped() {
+                for i in &seeded.files {
+                    let _ = std::fs::remove_file(&slot_paths[*i].0);
+                }
+                for d in seeded.dirs.iter().rev() {
+                    let _ = std::fs::remove_dir(d);
+                }
+                return Err(stopped_error(r));
+            }
+        }
+
+        let slots: Vec<Slot> = slot_paths
+            .iter()
+            .zip(&plan.files)
+            .map(|((at, dest), f)| Slot::new(at.clone(), dest.clone(), f.padding))
+            .collect();
+        for i in &seeded.files {
+            // Ours: removed again if the job is cancelled.
+            slots[*i].created.store(true, Relaxed);
+        }
         let stop = Arc::new(Control::new());
         let files = Arc::new(Files {
             slots,
             limits: spec.limits.clone(),
             stop: stop.clone(),
-            dirs: Mutex::new(Vec::new()),
+            dirs: Mutex::new(seeded.dirs),
             error: Mutex::new(None),
         });
 
@@ -764,6 +826,279 @@ impl Torrent {
         }
         r
     }
+}
+
+/// The `url-list` of a .torrent file (BEP 19): a string or a list of
+/// strings in the top-level dictionary. Only http(s) URLs.
+fn url_list(torrent: &[u8]) -> Vec<String> {
+    // A minimal bencode walk: skip values, read the one key we want.
+    fn skip(b: &[u8], i: usize, depth: usize) -> Option<usize> {
+        if depth > 64 {
+            return None;
+        }
+        match *b.get(i)? {
+            b'i' => Some(i + b[i..].iter().position(|&c| c == b'e')? + 1),
+            b'l' | b'd' => {
+                let mut j = i + 1;
+                while *b.get(j)? != b'e' {
+                    j = skip(b, j, depth + 1)?;
+                }
+                Some(j + 1)
+            }
+            b'0'..=b'9' => {
+                let colon = i + b[i..].iter().position(|&c| c == b':')?;
+                let n: usize = std::str::from_utf8(&b[i..colon]).ok()?.parse().ok()?;
+                let end = colon + 1 + n;
+                (end <= b.len()).then_some(end)
+            }
+            _ => None,
+        }
+    }
+    fn string(b: &[u8], i: usize) -> Option<(&[u8], usize)> {
+        let colon = i + b.get(i..)?.iter().position(|&c| c == b':')?;
+        let n: usize = std::str::from_utf8(&b[i..colon]).ok()?.parse().ok()?;
+        let s = b.get(colon + 1..colon + 1 + n)?;
+        Some((s, colon + 1 + n))
+    }
+    let mut out = Vec::new();
+    if torrent.first() != Some(&b'd') {
+        return out;
+    }
+    let mut i = 1;
+    while torrent.get(i).is_some_and(|&c| c != b'e') {
+        let Some((key, v)) = string(torrent, i) else { break };
+        if key == b"url-list" {
+            match torrent.get(v) {
+                Some(b'l') => {
+                    let mut j = v + 1;
+                    while torrent.get(j).is_some_and(|&c| c != b'e') {
+                        let Some((s, next)) = string(torrent, j) else { break };
+                        out.push(String::from_utf8_lossy(s).into_owned());
+                        j = next;
+                    }
+                }
+                Some(b'0'..=b'9') => {
+                    if let Some((s, _)) = string(torrent, v) {
+                        out.push(String::from_utf8_lossy(s).into_owned());
+                    }
+                }
+                _ => {}
+            }
+            break;
+        }
+        let Some(next) = skip(torrent, v, 0) else { break };
+        i = next;
+    }
+    out.retain(|u| {
+        let l = u.to_ascii_lowercase();
+        l.starts_with("http://") || l.starts_with("https://")
+    });
+    out
+}
+
+/// Web seeds in a magnet link (`ws=` parameters).
+fn magnet_web_seeds(source: &str) -> Vec<String> {
+    let Some(q) = source.strip_prefix("magnet:?") else {
+        return Vec::new();
+    };
+    q.split('&')
+        .filter_map(|kv| kv.strip_prefix("ws="))
+        .map(percent_decode)
+        .filter(|u| {
+            let l = u.to_ascii_lowercase();
+            l.starts_with("http://") || l.starts_with("https://")
+        })
+        .collect()
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2]))
+        {
+            out.push(h << 4 | l);
+            i += 3;
+        } else {
+            out.push(if b[i] == b'+' { b' ' } else { b[i] });
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Percent-encode one path segment for a URL.
+fn encode_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &c in s.as_bytes() {
+        if c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.' | b'_' | b'~') {
+            out.push(c as char);
+        } else {
+            out.push_str(&format!("%{c:02X}"));
+        }
+    }
+    out
+}
+
+/// The URL of one file on a web seed (BEP 19): a URL ending in `/` names a
+/// folder holding the torrent (by its name); for a single-file torrent a
+/// URL without it names the file itself.
+fn web_seed_url(base: &str, name: &str, path: &str, multi: bool) -> String {
+    if !multi && !base.ends_with('/') {
+        return base.to_string();
+    }
+    let mut u = base.to_string();
+    if !u.ends_with('/') {
+        u.push('/');
+    }
+    u.push_str(&encode_segment(name));
+    if multi {
+        for seg in path.split('/') {
+            u.push('/');
+            u.push_str(&encode_segment(seg));
+        }
+    }
+    u
+}
+
+#[derive(Default)]
+struct WebSeeded {
+    /// Files now complete from a web seed (indexes).
+    files: Vec<usize>,
+    /// Folders created for them.
+    dirs: Vec<PathBuf>,
+}
+
+/// Fetch the selected files from the web seeds into the paths the torrent
+/// engine will check. A seed that fails (or sends the wrong size) is
+/// dropped; files it didn't deliver are left to the peers.
+#[allow(clippy::too_many_arguments)]
+fn web_seed(
+    spec: &TorrentSpec,
+    plan: &TorrentPlan,
+    raw: &[(String, u64, bool)],
+    raw_name: &str,
+    multi: bool,
+    urls: &[String],
+    slot_paths: &[(PathBuf, Option<PathBuf>)],
+    progress: &Progress,
+    control: &Control,
+    events: &(dyn Fn(Event) + Sync),
+) -> WebSeeded {
+    let mut out = WebSeeded::default();
+    let mut todo: Vec<usize> = plan
+        .files
+        .iter()
+        .enumerate()
+        .filter(|(i, f)| f.selected && !f.padding && f.len > 0 && !slot_paths[*i].0.exists())
+        .map(|(i, _)| i)
+        .collect();
+    if todo.is_empty() {
+        return out;
+    }
+    let total: u64 = todo.iter().map(|&i| plan.files[i].len).sum();
+    progress.total.store(total, Relaxed);
+    progress.written.store(0, Relaxed);
+    progress.set_stage(Stage::Downloading);
+    let mut done_bytes = 0u64;
+    for base in urls {
+        if todo.is_empty() || control.stopped().is_some() {
+            break;
+        }
+        let host = host_of(base).unwrap_or_else(|| base.clone());
+        (events)(Event::Info(format!(
+            "web seed {host}: fetching {} file{} ({}) over HTTP; peers fill in anything missing or wrong",
+            todo.len(),
+            if todo.len() == 1 { "" } else { "s" },
+            crate::download::human(todo.iter().map(|&i| plan.files[i].len).sum())
+        )));
+        let mut left = Vec::new();
+        let mut failed = None;
+        for &i in &todo {
+            if failed.is_some() || control.stopped().is_some() {
+                left.push(i);
+                continue;
+            }
+            let f = &plan.files[i];
+            let target = &slot_paths[i].0;
+            let (Some(dir), Some(fname)) = (target.parent(), target.file_name()) else {
+                left.push(i);
+                continue;
+            };
+            // Folders this creates (removed again on cancel).
+            let mut missing = Vec::new();
+            let mut a = Some(dir);
+            while let Some(d) = a {
+                if d.exists() {
+                    break;
+                }
+                missing.push(d.to_path_buf());
+                a = d.parent();
+            }
+            let url = web_seed_url(base, raw_name, &raw[i].0, multi);
+            let mut ds = DownloadSpec::new(url.clone(), dir);
+            ds.file_name = Some(fname.to_string_lossy().into_owned());
+            ds.overwrite = Overwrite::Replace;
+            ds.limits = spec.limits.clone();
+            let sub = Progress::default();
+            let fwd = |e: Event| {
+                if matches!(e, Event::Retry { .. }) {
+                    (events)(e)
+                }
+            };
+            let finished = std::sync::atomic::AtomicBool::new(false);
+            let r = std::thread::scope(|s| {
+                s.spawn(|| {
+                    while !finished.load(Relaxed) {
+                        std::thread::sleep(Duration::from_millis(100));
+                        progress.written.store(done_bytes + sub.written.load(Relaxed), Relaxed);
+                        progress.received.store(done_bytes + sub.received.load(Relaxed), Relaxed);
+                    }
+                });
+                let r = crate::download::download(&ds, &sub, control, &fwd);
+                finished.store(true, Relaxed);
+                r
+            });
+            out.dirs.extend(missing.into_iter().rev());
+            let size = std::fs::metadata(target).map(|m| m.len()).ok();
+            match r {
+                Ok(_) if size == Some(f.len) => {
+                    done_bytes += f.len;
+                    out.files.push(i);
+                }
+                other => {
+                    let why = match other {
+                        Ok(_) => format!("it sent {} instead of {}", size.map(crate::download::human).unwrap_or("?".into()), crate::download::human(f.len)),
+                        Err(e) => e.to_string(),
+                    };
+                    let _ = std::fs::remove_file(target);
+                    let _ = std::fs::remove_file(crate::download::part_path(dir, &fname.to_string_lossy()));
+                    let _ = std::fs::remove_file(crate::download::state_path(dir, &url));
+                    if control.stopped().is_none() {
+                        (events)(Event::Info(format!(
+                            "web seed {host} didn't work for {} ({why}); using peers for the rest",
+                            f.path
+                        )));
+                    }
+                    failed = Some(());
+                    left.push(i);
+                }
+            }
+            progress.written.store(done_bytes, Relaxed);
+        }
+        todo = left;
+    }
+    // The download state folder in a destination may now be empty.
+    for (at, _) in slot_paths {
+        if let Some(d) = at.parent() {
+            let _ = std::fs::remove_dir(d.join(STATE_DIR));
+        }
+    }
+    out
 }
 
 fn join<T>(h: std::thread::ScopedJoinHandle<'_, Result<T>>) -> Result<T> {
@@ -1281,5 +1616,29 @@ mod tests {
             Some("t.example")
         );
         assert_eq!(host_of("nonsense"), None);
+    }
+
+    #[test]
+    fn web_seeds_are_read_and_mapped() {
+        // url-list as a list (after other keys, skipping nested values).
+        let t = b"d8:announce3:abc4:infod4:name1:x6:lengthi5ee8:url-listl20:http://a.example/ws/9:ftp://x/ye4:zzzzi1ee";
+        assert_eq!(url_list(t), vec!["http://a.example/ws/".to_string()]);
+        // ...or a single string.
+        assert_eq!(url_list(b"d4:infod1:ai1ee8:url-list18:https://b.example/e"), vec!["https://b.example/"]);
+        assert!(url_list(b"d4:infod1:ai1eee").is_empty());
+        assert!(url_list(b"garbage").is_empty());
+        assert!(url_list(b"d8:url-listl999:xee").is_empty());
+        // Magnet ws= parameters, percent-decoded.
+        assert_eq!(
+            magnet_web_seeds("magnet:?xt=urn:btih:00&ws=https%3A%2F%2Fm.example%2Fa%20b%2F&dn=x"),
+            vec!["https://m.example/a b/"]
+        );
+        // BEP 19 mapping.
+        assert_eq!(web_seed_url("http://h/f.iso", "f.iso", "f.iso", false), "http://h/f.iso");
+        assert_eq!(web_seed_url("http://h/pub/", "f.iso", "f.iso", false), "http://h/pub/f.iso");
+        assert_eq!(
+            web_seed_url("http://h/pub", "My Game", "data/level 1.pak", true),
+            "http://h/pub/My%20Game/data/level%201.pak"
+        );
     }
 }

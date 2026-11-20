@@ -669,12 +669,7 @@ Known limits and trade-offs:
     build's "needs the full build" error.
 
 Known limits and trade-offs:
-* **No web seeds (BEP 19 / `url-list`).** librqbit doesn't implement them,
-  so the spec's "web seeds + hybrid HTTP/torrent" isn't in this milestone.
-  A torrent whose only source is its web seed won't download. **Decided
-  (2026-11-18): deferred.** When it's picked up, it gets built as a small
-  patch to librqbit (piece requests served from HTTP ranges), not as a
-  torrent engine of our own.
+* **No web seeds (BEP 19 / `url-list`)** (superseded later: see 5l).
 * Only single-archive torrents are extracted. A multi-file torrent with
   archives inside is installed as files.
 * The torrent's own piece hashes are the integrity check; `--sha256` and
@@ -1124,6 +1119,34 @@ Known limits:
   matched a separate download byte for byte.
 * Not covered by automated tests: the fallback from HTTP/1.1 (no server
   that refuses HTTP/1.1 was available to try).
+
+## 5l. Web seeds (built)
+
+* librqbit doesn't implement BEP 19, so Rivet does it around it, without
+  patching it: the `url-list` (a string or a list) is read from the
+  .torrent with a minimal bencode walk, and `ws=` from magnet links.
+  Only http(s) URLs; their hosts are shown in the plan like trackers.
+* Mirror first, swarm second: each selected file is fetched with Rivet's
+  own HTTP engine (parallel segments, retries, limits) into the exact path
+  the torrent storage uses for it (`<file>.rivet-part`, or the scratch
+  file of an archive being extracted). The torrent engine then starts,
+  checks every piece against the torrent's hashes (as it does when
+  resuming), and downloads only what's missing or wrong from peers. A
+  mirror with a different version can't spoil the install: its bad pieces
+  fail the check and are replaced.
+* URL mapping per BEP 19: a URL ending in `/` is a folder holding the
+  torrent by name (and, for multi-file torrents, its paths, each segment
+  percent-encoded); without it, a single-file torrent's URL is the file.
+* A mirror that fails a file (an error, or the wrong size) is dropped
+  with a note ("web seed X didn't work for ...; using peers for the
+  rest") and its partial file removed; the next mirror is tried, then the
+  peers.
+* Files and folders the mirror created count as the job's own, so a
+  cancel removes them like anything else the torrent wrote.
+* Not done: mirror and peers at the same time. The torrent engine has no
+  way to take pieces from outside, so it would mean patching it; with a
+  working mirror the swarm usually has little left to do.
+* Off with `--no-web-seeds`; not used when verifying or repairing.
 
 ## 6. Build environment
 * Rust stable, `x86_64-pc-windows-msvc` target, with Visual Studio 2022 Build

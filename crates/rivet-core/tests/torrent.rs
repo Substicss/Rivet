@@ -653,3 +653,141 @@ fn verify_and_repair_a_torrent_install_in_place() {
     }
     assert!(!dest.join(".rivet").exists());
 }
+
+/// The .torrent with a web seed (`url-list`) added: the key sorts after
+/// "info", so it goes last in the top-level dictionary.
+fn with_web_seed(torrent: &[u8], url: &str) -> Vec<u8> {
+    let mut t = torrent[..torrent.len() - 1].to_vec();
+    t.extend_from_slice(format!("8:url-list{}:{}e", url.len(), url).as_bytes());
+    t
+}
+
+/// A web server holding `files` under `/ws/Game/...`.
+fn web_seed_server(files: &[(&str, Vec<u8>)], break_one: bool) -> rivet_testserver::TestServer {
+    let mut cfg = rivet_testserver::Config::default();
+    for (i, (p, d)) in files.iter().enumerate() {
+        let mut d = d.clone();
+        if break_one && i == 2 {
+            d[1000] ^= 0xff; // right size, wrong bytes
+        }
+        cfg.resources.insert(
+            format!("/ws/Game/{p}"),
+            rivet_testserver::Resource::new(rivet_testserver::Content::Bytes(Arc::new(d))),
+        );
+    }
+    rivet_testserver::TestServer::start(cfg).unwrap()
+}
+
+fn infos(run: impl FnOnce(&(dyn Fn(rivet_core::progress::Event) + Sync))) -> Vec<String> {
+    let seen = std::sync::Mutex::new(Vec::new());
+    run(&|e| {
+        if let rivet_core::progress::Event::Info(m) = e {
+            seen.lock().unwrap().push(m);
+        }
+    });
+    seen.into_inner().unwrap()
+}
+
+#[test]
+fn a_web_seed_alone_delivers_the_torrent() {
+    let base = tmpdir("webseed");
+    let (root, files) = game(&base.join("src"));
+    let s = seed(&root, 16 * 1024);
+    let ws = web_seed_server(&files, false);
+    let tf = base.join("ws.torrent");
+    std::fs::write(&tf, with_web_seed(&s.bytes, &ws.url("/ws/"))).unwrap();
+    let dest = base.join("dest");
+    // No usable peer: everything has to come from the web seed.
+    let dead = SocketAddr::from(([127, 0, 0, 1], free_port()));
+    let sp = spec(tf.to_str().unwrap(), &dest, dead);
+    let t = Torrent::open(sp, &Control::new()).unwrap();
+    assert_eq!(t.plan.web_seeds, vec![ws.addr.to_string()]);
+    let mut o = None;
+    let msgs = infos(|ev| o = Some(t.download(&Progress::default(), &Control::new(), ev)));
+    let o = o.unwrap().unwrap();
+    assert_eq!(o.files, files.len());
+    for (p, d) in &files {
+        assert_eq!(&std::fs::read(dest.join("Game").join(p)).unwrap(), d, "{p}");
+    }
+    assert!(msgs.iter().any(|m| m.contains("web seed")), "{msgs:?}");
+    assert_eq!(ws.log().len(), files.len());
+    let mut want: Vec<String> = files.iter().map(|(p, _)| format!("Game/{p}")).collect();
+    want.sort();
+    assert_eq!(tree(&dest), want, "no part files or state left behind");
+}
+
+#[test]
+fn a_bad_web_seed_is_corrected_by_peers() {
+    let base = tmpdir("webseed-bad");
+    let (root, files) = game(&base.join("src"));
+    let s = seed(&root, 16 * 1024);
+    // One file has the right size but a wrong byte: its piece fails the
+    // hash check and comes from the peer instead.
+    let ws = web_seed_server(&files, true);
+    let tf = base.join("ws.torrent");
+    std::fs::write(&tf, with_web_seed(&s.bytes, &ws.url("/ws/"))).unwrap();
+    let dest = base.join("dest");
+    let o = run(spec(tf.to_str().unwrap(), &dest, s.addr)).unwrap();
+    assert!(o.downloaded > 0, "the peer supplied the bad piece");
+    for (p, d) in &files {
+        assert_eq!(&std::fs::read(dest.join("Game").join(p)).unwrap(), d, "{p}");
+    }
+
+    // A web seed that doesn't have the files: noted, and peers do it all.
+    let empty = rivet_testserver::TestServer::start(Default::default()).unwrap();
+    let tf2 = base.join("ws2.torrent");
+    std::fs::write(&tf2, with_web_seed(&s.bytes, &empty.url("/ws/"))).unwrap();
+    let dest2 = base.join("dest2");
+    let t = Torrent::open(spec(tf2.to_str().unwrap(), &dest2, s.addr), &Control::new()).unwrap();
+    let mut o = None;
+    let msgs = infos(|ev| o = Some(t.download(&Progress::default(), &Control::new(), ev)));
+    o.unwrap().unwrap();
+    assert!(msgs.iter().any(|m| m.contains("didn't work")), "{msgs:?}");
+    for (p, d) in &files {
+        assert_eq!(&std::fs::read(dest2.join("Game").join(p)).unwrap(), d, "{p}");
+    }
+    assert_eq!(empty.log().len(), 1, "one failed file stops using that seed");
+
+    // Turned off: never contacted.
+    let ws3 = web_seed_server(&files, false);
+    let tf3 = base.join("ws3.torrent");
+    std::fs::write(&tf3, with_web_seed(&s.bytes, &ws3.url("/ws/"))).unwrap();
+    let mut sp = spec(tf3.to_str().unwrap(), &base.join("dest3"), s.addr);
+    sp.web_seeds = false;
+    let t = Torrent::open(sp, &Control::new()).unwrap();
+    assert!(t.plan.web_seeds.is_empty());
+    t.download(&Progress::default(), &Control::new(), &|_| {}).unwrap();
+    assert!(ws3.log().is_empty());
+}
+
+#[test]
+fn a_web_seed_feeds_an_archive_torrent_that_is_extracted() {
+    let base = tmpdir("webseed-zip");
+    let entries: Vec<(String, Vec<u8>)> = (0..12)
+        .map(|i| (format!("app/f{i}.bin"), data(40_000 + i * 977, 70 + i as u64)))
+        .collect();
+    let refs: Vec<(&str, &[u8])> = entries.iter().map(|(n, d)| (n.as_str(), d.as_slice())).collect();
+    let zip = zip_of(&refs);
+    let src = base.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("app.zip"), &zip).unwrap();
+    let s = seed(&src.join("app.zip"), 16 * 1024);
+    // A single-file torrent's web seed URL names the file itself.
+    let mut cfg = rivet_testserver::Config::default();
+    cfg.resources.insert(
+        "/mirror/app.zip".into(),
+        rivet_testserver::Resource::new(rivet_testserver::Content::Bytes(Arc::new(zip))),
+    );
+    let ws = rivet_testserver::TestServer::start(cfg).unwrap();
+    let tf = base.join("z.torrent");
+    std::fs::write(&tf, with_web_seed(&s.bytes, &ws.url("/mirror/app.zip"))).unwrap();
+    let dest = base.join("dest");
+    let dead = SocketAddr::from(([127, 0, 0, 1], free_port()));
+    let o = run(spec(tf.to_str().unwrap(), &dest, dead)).unwrap();
+    assert_eq!(o.extracted.as_ref().unwrap().stats.files, entries.len() as u64);
+    for (n, d) in &entries {
+        assert_eq!(&std::fs::read(dest.join(n)).unwrap(), d, "{n}");
+    }
+    assert_eq!(ws.log().len(), 1);
+    assert!(!dest.join("app.zip").exists(), "the archive isn't kept");
+}

@@ -57,6 +57,9 @@ AFTER INSTALL (all optional; nothing outside --dest unless asked):
 TORRENTS (full build; --include/--exclude/--route pick and place the torrent's files):
         --no-dht               Don't use the DHT (only trackers and --peer)
         --no-trackers          Don't contact the torrent's trackers
+        --no-web-seeds         Don't fetch from the torrent's web seeds (HTTP
+                               mirrors it lists; by default files come from
+                               them first and peers fill in the rest)
         --peer <HOST:PORT>     Connect to this peer too (repeatable)
         --listen-port <PORT>   Accept incoming peers (Windows may ask about the firewall)
         --seed                 Keep uploading after the download completes (until Ctrl+C)
@@ -172,6 +175,7 @@ fn looks_like_archive(name: &str) -> bool {
 struct TorrentArgs {
     no_dht: bool,
     no_trackers: bool,
+    no_web_seeds: bool,
     peers: Vec<std::net::SocketAddr>,
     listen_port: Option<u16>,
     seed: bool,
@@ -349,6 +353,7 @@ fn parse_args(argv: Vec<std::ffi::OsString>) -> Result<Option<Args>, String> {
             }
             Long("no-dht") => ta.no_dht = true,
             Long("no-trackers") => ta.no_trackers = true,
+            Long("no-web-seeds") => ta.no_web_seeds = true,
             Long("peer") => {
                 use std::net::ToSocketAddrs;
                 let v = val(&mut p)?;
@@ -1008,6 +1013,7 @@ fn run_in_helper(a: &Args, control: &Arc<Control>) -> ExitCode {
     let tf = rivet_core::helper::TorrentFlags {
         no_dht: a.ta.no_dht,
         no_trackers: a.ta.no_trackers,
+        no_web_seeds: a.ta.no_web_seeds,
         peers: a.ta.peers.iter().map(|p| p.to_string()).collect(),
         listen_port: a.ta.listen_port,
         seed: a.ta.seed,
@@ -2015,6 +2021,9 @@ fn print_torrent_plan(p: &rivet_core::torrent::TorrentPlan, dry_run: bool) {
     } else {
         println!("  Trackers    {}", p.trackers.join(", "));
     }
+    if !p.web_seeds.is_empty() {
+        println!("  Web seeds   {} (files come from here first)", p.web_seeds.join(", "));
+    }
     if p.peers_seen > 0 {
         println!("  Peers       {} found so far", p.peers_seen);
     }
@@ -2056,6 +2065,7 @@ fn torrent_job(
     spec.dest_dir = std::path::absolute(&spec.dest_dir).unwrap_or(spec.dest_dir);
     spec.dht = !ta.no_dht;
     spec.trackers = !ta.no_trackers;
+    spec.web_seeds = !ta.no_web_seeds;
     spec.peers = ta.peers.clone();
     spec.listen = ta
         .listen_port

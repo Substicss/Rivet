@@ -465,6 +465,9 @@ fn torrent_info(p: &rivet_core::torrent::TorrentPlan) -> PlanInfo {
     if !p.trackers.is_empty() {
         peers.push(format!("trackers: {}", p.trackers.join(", ")));
     }
+    if !p.web_seeds.is_empty() {
+        peers.push(format!("web seeds: {}", p.web_seeds.join(", ")));
+    }
     lines.push((peers.join("  ·  "), Tone::Strong));
     let picked = p.files.iter().filter(|f| f.selected).count();
     let real = p.files.iter().filter(|f| !f.padding).count();

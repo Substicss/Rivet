@@ -290,7 +290,7 @@ pub fn state_path(dest_dir: &Path, url: &str) -> PathBuf {
         .join(format!("{}.state", url_key(url)))
 }
 
-fn part_path(dest_dir: &Path, name: &str) -> PathBuf {
+pub(crate) fn part_path(dest_dir: &Path, name: &str) -> PathBuf {
     dest_dir.join(format!("{name}{PART_SUFFIX}"))
 }
 

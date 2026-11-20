@@ -91,6 +91,7 @@ const ALLOWED: &[(&str, bool)] = &[
     ("--schedule", true),
     ("--no-dht", false),
     ("--no-trackers", false),
+    ("--no-web-seeds", false),
     ("--peer", true),
     ("--listen-port", true),
     ("--seed", false),
@@ -151,6 +152,7 @@ pub fn check_args(args: &[String]) -> std::result::Result<(), String> {
 pub struct TorrentFlags {
     pub no_dht: bool,
     pub no_trackers: bool,
+    pub no_web_seeds: bool,
     pub peers: Vec<String>,
     pub listen_port: Option<u16>,
     pub seed: bool,
@@ -339,6 +341,9 @@ pub fn job_args(
     }
     if torrent.no_trackers {
         flag("--no-trackers", None);
+    }
+    if torrent.no_web_seeds {
+        flag("--no-web-seeds", None);
     }
     for p in &torrent.peers {
         flag("--peer", Some(p.clone()));
